@@ -1,3 +1,18 @@
+> [!IMPORTANT]
+> **非官方修改版（Unofficial Fork）**
+>
+> 本仓库是 [Sorihiko/DangoMusic](https://github.com/Sorihiko/DangoMusic) 的非官方修改版 fork，基于上游 **v1.8.0**（提交 `a104312`），继续以 **GPL-3.0** 协议开源（原 `LICENSE` 文件保持不变）。原作者与版权归 **Sorihiko** 及各贡献者所有；原版问题仍以上游仓库为准，本 fork 的修改不代表上游。
+>
+> **本 fork 的修改（日期：2027-01-01）**
+> - `1.20.1-forge` 专用服务器「一起听歌」通道修复（`9157f6e`）
+> - 酷狗 `ppage_id` 单值与 `album_audio_id` 修复（`1628643`，参考上游 issue #103）
+> - FLAC 尾帧容错 / 单曲循环修复（`9a8b748`，参考上游 issue #104）
+> - NeoForge 26.1.2 / 26.2 / 26.3 专用服务器「一起听歌」修复（`14b7b7b`，参考上游 PR #108）
+> - 26.3 Vulkan 离屏窗口 16×16 修复（`91030ed`，参考上游 PR #107）
+>
+> **致谢**
+> 感谢原作者 [@Sorihiko](https://github.com/Sorihiko) 以及上游贡献者 [@shamate-tv](https://github.com/shamate-tv)（PR #108）、[@kuxiaole](https://github.com/kuxiaole)（PR #107）、[@2783070027](https://github.com/2783070027)（issue #103、#104）。
+
 <p align="center"><img src="docs/logo.png" alt="Dango Music" width="220"></p>
 
 <h1 align="center">Dango Music</h1>
