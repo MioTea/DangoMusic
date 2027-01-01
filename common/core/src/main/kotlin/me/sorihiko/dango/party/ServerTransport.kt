@@ -9,6 +9,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToLong
 
 /**
  * 一起听歌经当前服务器同步（局域网 / 内网穿透联机时服务器就是房主的游戏，里面跑着 [PartyServer]）。
@@ -28,7 +29,12 @@ object ServerTransport : PartyTransport {
 
     /** 服务器给的身份（玩家的 UUID）；没打过招呼是空的 */
     @Volatile private var myUid = ""
-    @Volatile private var clockOffset = 0L
+    /** 服务器时间 - 本机时间（毫秒，带小数；最小 RTT 样本的 (before + after) / 2 补偿后） */
+    @Volatile private var clockOffsetMs = 0.0
+    @Volatile override var clockRttMs: Long = 0L
+        private set
+    @Volatile override var clockErrorMs: Long = 0L
+        private set
     /** 这次进服务器打招呼的结果：null = 还没试，true / false = 能不能用 */
     @Volatile private var hello: Boolean? = null
     @Volatile private var helloAt = 0L
@@ -48,12 +54,21 @@ object ServerTransport : PartyTransport {
     fun ready(): Boolean {
         hello?.let { ok -> if (ok || System.currentTimeMillis() - helloAt < 10_000L) return ok }
         helloAt = System.currentTimeMillis()
+        val beforeWall = System.currentTimeMillis()
+        val beforeNano = System.nanoTime()
         val r = request(JsonObject().apply { addProperty("op", "hello") }, HELLO_TIMEOUT_MS)
+        val afterNano = System.nanoTime()
         val ok = r != null && r.get("protocol")?.takeIf { it.isJsonPrimitive }?.asInt == PartyNet.PROTOCOL &&
             !r.get("uid")?.takeIf { it.isJsonPrimitive }?.asString.isNullOrEmpty()
         if (ok) {
             myUid = r!!.get("uid").asString
-            r.get("now")?.takeIf { it.isJsonPrimitive }?.asLong?.let { clockOffset = it - System.currentTimeMillis() }
+            r.get("now")?.takeIf { it.isJsonPrimitive }?.asLong?.let { server ->
+                // 和 syncClock 一样：用 (before + after) / 2 补偿 RTT，RTT 用单调时钟算
+                val s = ClockSync.sample(beforeWall, beforeNano, afterNano, server)
+                clockOffsetMs = s.offsetMs
+                clockRttMs = kotlin.math.round(s.rttMs).toLong()
+                clockErrorMs = kotlin.math.round(s.errorMs).toLong()
+            }
         }
         hello = ok
         return ok
@@ -114,6 +129,9 @@ object ServerTransport : PartyTransport {
     internal fun disconnected() {
         hello = null
         myUid = ""
+        clockOffsetMs = 0.0
+        clockRttMs = 0L
+        clockErrorMs = 0L
         listeners.clear()
         for (f in pending.values) f.completeExceptionally(IllegalStateException("disconnected"))
         pending.clear()
@@ -124,12 +142,53 @@ object ServerTransport : PartyTransport {
 
     override fun ensureAuth(): Boolean = ready()
 
+    /**
+     * NTP 式多轮对时：连发 7 次、间隔约 40ms（总耗时通常 < 0.3s，最坏 0.45s 截止），
+     * 每轮用单调时钟量 RTT，丢弃超时 / 异常大 RTT 样本，选最小 RTT（链路最接近对称）的样本作为 clockOffset。
+     * 协议保持 {"op":"time"} -> {"now":...} 完全不变，旧版服务端也能用。
+     */
     override fun syncClock() {
-        val r = request(JsonObject().apply { addProperty("op", "time") }) ?: return
-        r.get("now")?.takeIf { it.isJsonPrimitive }?.asLong?.let { clockOffset = it - System.currentTimeMillis() }
+        val samples = ArrayList<ClockSync.Sample>(7)
+        val deadline = System.nanoTime() + 420_000_000L
+        for (round in 0 until 7) {
+            if (round > 0) {
+                val remainNanos = deadline - System.nanoTime()
+                if (remainNanos <= 0L) break
+                val waitMs = minOf(40L, remainNanos / 1_000_000L)
+                if (waitMs > 0L) {
+                    try {
+                        Thread.sleep(waitMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+            }
+            val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 10L && round > 0) break
+            val timeout = remainingMs.coerceIn(10L, 400L)
+            val beforeWall = System.currentTimeMillis()
+            val beforeNano = System.nanoTime()
+            val r = request(JsonObject().apply { addProperty("op", "time") }, timeout)
+            val afterNano = System.nanoTime()
+            val server = r?.get("now")?.takeIf { it.isJsonPrimitive }?.asLong
+            if (server != null) samples += ClockSync.sample(beforeWall, beforeNano, afterNano, server)
+        }
+        val best = ClockSync.chooseBest(samples)
+        if (best == null) {
+            me.sorihiko.dango.DangoLogger.warn("Listen Together: server clock sync failed ({} samples)", samples.size)
+            return
+        }
+        clockOffsetMs = best.offsetMs
+        clockRttMs = kotlin.math.round(best.rttMs).toLong()
+        clockErrorMs = kotlin.math.round(best.errorMs).toLong()
+        me.sorihiko.dango.DangoLogger.info(
+            "Listen Together: server clock offset={}ms (min rtt={}ms, est error=+/-{}ms, {}/7 rounds)",
+            clockOffsetMs.roundToLong(), clockRttMs, clockErrorMs, samples.size,
+        )
     }
 
-    override fun serverNow(): Long = System.currentTimeMillis() + clockOffset
+    override fun serverNow(): Long = (System.currentTimeMillis() + clockOffsetMs).roundToLong()
 
     override fun serverTimestamp(): JsonElement = JsonParser().parse("""{".sv":"timestamp"}""")
 

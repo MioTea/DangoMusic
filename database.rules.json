@@ -33,6 +33,7 @@
           "pos": { ".validate": "newData.isNumber()" },
           "playing": { ".validate": "newData.isBoolean()" },
           "at": { ".validate": "newData.isNumber()" },
+          "startAt": { ".validate": "newData.isNumber()" },
           "$other": { ".validate": false }
         },
         "req": {

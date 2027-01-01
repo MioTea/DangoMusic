@@ -63,6 +63,33 @@ object MusicPlayer {
     @Volatile private var seekBaseMs = 0L
     @Volatile private var pausedAtMs = 0L
 
+    // ---------------------------------------------------------------- 一起听：卡点齐播 / PCM 微调速
+
+    /** 房主正在等待 startAt 齐播的信息（pos 是 startAt 时刻的位置） */
+    internal class PendingHostStart(val trackKey: String, val posMs: Long, val startAt: Long)
+
+    @Volatile private var hostStartInfo: PendingHostStart? = null
+    /** 房主这次解码已经开始、但还没定下 startAt；期间 hostTick 不要发旧状态抢跑 */
+    @Volatile private var hostStartArmed = false
+    /** 正在等 startAt 的解码代数（-1 = 没有在等），避免旧解码线程退出时清掉新一次的等待标记 */
+    @Volatile private var partyStartWaitingGen = -1
+
+    internal fun pendingHostStart(trackKey: String): PendingHostStart? =
+        hostStartInfo?.takeIf { it.trackKey == trackKey }
+
+    internal fun hostStartArmed(): Boolean = hostStartArmed
+
+    internal fun isPartyStartWaiting(): Boolean = partyStartWaitingGen == generation
+
+    internal fun clearPendingHostStart() {
+        hostStartInfo = null
+        hostStartArmed = false
+    }
+
+    private fun notifyParty() {
+        if (party.role != me.sorihiko.dango.party.ListenParty.Role.NONE) party.notifyLocalChange()
+    }
+
     val durationMs: Long get() = current?.durationMs ?: 0L
 
     // ---------------------------------------------------------------- 鼓点检测（文闪用）
@@ -120,7 +147,13 @@ object MusicPlayer {
 
     val positionMs: Long
         get() = when (state) {
-            State.PLAYING -> { val us = line?.positionMicros ?: 0L; songAt(us) ?: (seekBaseMs + us / 1000) }
+            State.PLAYING -> {
+                val l = line
+                if (l == null) pausedAtMs else {
+                    val us = l.positionMicros
+                    songAt(us) ?: (seekBaseMs + us / 1000)
+                }
+            }
             State.PAUSED -> pausedAtMs
             else -> 0L
         }
@@ -238,11 +271,13 @@ object MusicPlayer {
         stopLine()
         audio = null
         current = track
+        pausedAtMs = 0L
         state = State.LOADING
         message = "加载中…"
         PlaybackQuality.override = null
         playingQuality = ""
-        loader.execute { load(gen, track) }
+        loader.execute { load(gen, track, hostSchedulable = true) }
+        notifyParty()
         if (radio != null && idx >= q.size - 2) extendRadio(null)
     }
 
@@ -339,14 +374,15 @@ object MusicPlayer {
     }
 
     /** 一起听：跳到 ms 并设成播放 / 暂停（当前这首已经下载好时用） */
-    @Synchronized fun syncTo(ms: Long, play: Boolean) {
+    @Synchronized fun syncTo(ms: Long, play: Boolean, scheduleHost: Boolean = false) {
         val bytes = audio ?: return
         val target = ms.coerceIn(0L, max(0L, durationMs - 500))
         pausedAtMs = target
         state = if (play) State.PLAYING else State.PAUSED   // 解码线程据此决定声卡是开着还是停着
         val gen = ++generation
         stopLine()
-        startDecode(gen, bytes, target)
+        startDecode(gen, bytes, target, hostSchedulable = scheduleHost && play)
+        if (scheduleHost && party.role == me.sorihiko.dango.party.ListenParty.Role.HOST) notifyParty()
     }
 
     fun next() {
@@ -400,13 +436,20 @@ object MusicPlayer {
                 pausedAtMs = positionMs
                 state = State.PAUSED
                 line?.stop()
+                notifyParty()
             }
             State.PAUSED -> {
                 val l = line
                 if (l != null) {
-                    // 声卡输出只是停住了，接着放就行；解码线程看到状态变回 PLAYING 会继续写数据
-                    state = State.PLAYING
-                    l.start()
+                    if (party.role == me.sorihiko.dango.party.ListenParty.Role.HOST && party.hostStartLeadMs() > 0L) {
+                        // 有成员一起听：从这里重新解码，和成员卡同一个 startAt 同时出声，避免本地先响
+                        syncTo(pausedAtMs, true, scheduleHost = true)
+                    } else {
+                        // 声卡输出只是停住了，接着放就行；解码线程看到状态变回 PLAYING 会继续写数据
+                        state = State.PLAYING
+                        l.start()
+                        notifyParty()
+                    }
                 } else {
                     seekLocal(pausedAtMs)
                 }
@@ -426,16 +469,20 @@ object MusicPlayer {
     @Synchronized private fun seekLocal(ms: Long) {
         val bytes = audio ?: return
         val target = ms.coerceIn(0L, max(0L, durationMs - 500))
-        // 暂停时拖动：停在新位置，仍保持暂停
-        if (state == State.PAUSED) pausedAtMs = target
+        pausedAtMs = target
         val gen = ++generation
         stopLine()
+        hostStartInfo = null
         startDecode(gen, bytes, target)
+        notifyParty()
     }
 
     @Synchronized fun stop() {
         ++generation
         stopLine()
+        hostStartInfo = null
+        hostStartArmed = false
+        partyStartWaitingGen = -1
         audio = null
         current = null
         state = State.STOPPED
@@ -444,7 +491,7 @@ object MusicPlayer {
 
     // ---------------------------------------------------------------- 加载 / 解码
 
-    private fun load(gen: Int, track: NeteaseTrack, startAt: (() -> Long)? = null, paused: Boolean = false) {
+    private fun load(gen: Int, track: NeteaseTrack, startAt: (() -> Long)? = null, paused: Boolean = false, hostSchedulable: Boolean = false) {
         try {
             val kugou = if (track.source == MusicSource.KUGOU) KugouMusicSource.loadAudio(track) { gen == generation } else null
             val url = if (track.source == MusicSource.KUGOU) kugou?.info else MusicSources.api(track.source).songUrl(track)
@@ -479,7 +526,7 @@ object MusicPlayer {
                 pausedAtMs = start
                 state = State.PAUSED
             }
-            startDecode(gen, bytes, start)
+            startDecode(gen, bytes, start, hostSchedulable)
         } catch (e: Throwable) {
             // 包括 NoClassDefFoundError 之类的 Error：不接住的话线程会悄悄退出，界面一直停在"加载中"
             if (track.source == MusicSource.NETEASE) {
@@ -634,14 +681,78 @@ object MusicPlayer {
         return gain.coerceIn(0.25f, 2f)
     }
 
-    private fun startDecode(gen: Int, bytes: ByteArray, startMs: Long) {
-        Thread({ decodeLoop(gen, bytes, startMs) }, "Dango-MusicDecode").apply {
+    @Synchronized private fun startDecode(gen: Int, bytes: ByteArray, startMs: Long, hostSchedulable: Boolean = false) {
+        if (gen != generation) return
+        hostStartInfo = null
+        hostStartArmed = hostSchedulable && party.role == me.sorihiko.dango.party.ListenParty.Role.HOST &&
+            party.hostStartLeadMs() > 0L
+        partyStartWaitingGen = -1
+        Thread({ decodeLoop(gen, bytes, startMs, hostSchedulable) }, "Dango-MusicDecode").apply {
             isDaemon = true
             start()
         }
     }
 
-    private fun decodeLoop(gen: Int, bytes: ByteArray, startMs: Long) {
+    private enum class StartGate { START, PAUSED, CANCEL }
+
+    /**
+     * 成员：解码完成、打开声卡后，在真正 out.start() 前等房主的 startAt（最后 5ms 自旋）。
+     * 等待期间房主暂停 / 切歌也会及时取消或转入暂停。
+     */
+    private fun waitForMemberStart(gen: Int, trackKey: String?): StartGate {
+        partyStartWaitingGen = gen
+        try {
+            while (gen == generation) {
+                val gate = party.memberStartGate(trackKey)
+                when {
+                    gate == me.sorihiko.dango.party.ListenParty.MEMBER_GATE_CANCEL -> return StartGate.CANCEL
+                    gate == me.sorihiko.dango.party.ListenParty.MEMBER_GATE_PAUSED -> return StartGate.PAUSED
+                    gate <= 0L -> return StartGate.START
+                    else -> {
+                        val remain = gate - party.serverNowMs()
+                        if (remain <= 0L) return StartGate.START
+                        if (remain > 12L) {
+                            Thread.sleep(minOf(remain - 5L, 20L))
+                        } else if (remain > 5L) {
+                            Thread.sleep(1L)
+                        } else {
+                            while (gen == generation && party.serverNowMs() < gate) Thread.yield()
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (partyStartWaitingGen == gen) partyStartWaitingGen = -1
+        }
+        return StartGate.CANCEL
+    }
+
+    /** 房主：有成员时先定下 startAt 并通知 ListenParty 发齐播状态，再卡到 startAt 出声 */
+    private fun waitForHostStart(startAt: Long, gen: Int): StartGate {
+        partyStartWaitingGen = gen
+        try {
+            while (gen == generation) {
+                if (state == State.PAUSED) return StartGate.PAUSED
+                if (party.role != me.sorihiko.dango.party.ListenParty.Role.HOST) return StartGate.START
+                val remain = startAt - party.serverNowMs()
+                if (remain <= 0L) return StartGate.START
+                if (remain > 12L) {
+                    Thread.sleep(minOf(remain - 5L, 20L))
+                } else if (remain > 5L) {
+                    Thread.sleep(1L)
+                } else {
+                    while (gen == generation && state != State.PAUSED &&
+                        party.role == me.sorihiko.dango.party.ListenParty.Role.HOST &&
+                        party.serverNowMs() < startAt) Thread.yield()
+                }
+            }
+        } finally {
+            if (partyStartWaitingGen == gen) partyStartWaitingGen = -1
+        }
+        return StartGate.CANCEL
+    }
+
+    private fun decodeLoop(gen: Int, bytes: ByteArray, startMs: Long, hostSchedulable: Boolean = false) {
         var out: AudioOutput? = null
         var finished = false
         var playedMs = 0L
@@ -659,6 +770,7 @@ object MusicPlayer {
             var decodedMs = skipped
             // 变速变调：写进声卡的每一块都记一笔"声卡时间 ↔ 歌曲时间"，进度按它算
             val trackKey = current?.key
+            var driftCorrector: PcmDriftCorrector? = null
             var stretcher: SoundStretcher? = null
             var equalizer: Equalizer? = null
             var outUs = 0L
@@ -681,11 +793,64 @@ object MusicPlayer {
                     val format = AudioFormat(frame.rate.toFloat(), 16, frame.channels, true, false)
                     out = openOutput(format, frame.rate * frame.channels * 2 / 4)   // 约 0.25 秒缓冲
                     line = out
-                    if (state == State.PAUSED) {
-                        out.stop()
-                    } else {
+                    var startNow = state != State.PAUSED
+                    if (startNow && party.role == me.sorihiko.dango.party.ListenParty.Role.MEMBER && current?.key == trackKey) {
+                        when (waitForMemberStart(gen, trackKey)) {
+                            StartGate.CANCEL -> {
+                                if (gen == generation) hostStartArmed = false
+                                break
+                            }
+                            StartGate.PAUSED -> {
+                                pausedAtMs = party.memberPausedPosition(trackKey)
+                                state = State.PAUSED
+                                startNow = false
+                            }
+                            StartGate.START -> {}
+                        }
+                    }
+                    if (startNow && hostSchedulable && party.role == me.sorihiko.dango.party.ListenParty.Role.HOST) {
+                        val lead = party.hostStartLeadMs()
+                        if (lead > 0L) {
+                            val startAt = party.serverNowMs() + lead
+                            hostStartInfo = PendingHostStart(trackKey.orEmpty(), seekBaseMs, startAt)
+                            hostStartArmed = false
+                            party.notifyLocalChange()
+                            when (waitForHostStart(startAt, gen)) {
+                                StartGate.PAUSED -> {
+                                    if (gen == generation) {
+                                        hostStartInfo = null
+                                        hostStartArmed = false
+                                        startNow = false
+                                        party.notifyLocalChange()
+                                    }
+                                }
+                                StartGate.CANCEL -> {
+                                    if (gen == generation) {
+                                        hostStartInfo = null
+                                        hostStartArmed = false
+                                    }
+                                    break
+                                }
+                                StartGate.START -> {
+                                    if (gen == generation) {
+                                        hostStartInfo = null
+                                        hostStartArmed = false
+                                    }
+                                }
+                            }
+                        } else {
+                            hostStartArmed = false
+                        }
+                    } else if (hostSchedulable) {
+                        hostStartArmed = false
+                    }
+                    if (gen != generation) break
+                    if (startNow) {
                         out.start()
                         state = State.PLAYING
+                        if (party.role == me.sorihiko.dango.party.ListenParty.Role.HOST) party.notifyLocalChange()
+                    } else {
+                        out.stop()
                     }
                 }
                 // 暂停：不再往声卡写数据，原地等待。
@@ -747,21 +912,53 @@ object MusicPlayer {
                     outPcm = st.process(pcm, len)
                     outLen = st.lastLength
                 }
-                val outFrames = outLen / ch
-                val outMs = outFrames * 1000f / frame.rate
-                val chunkSongMs = songOutMs
-                anchor(outUs, chunkSongMs, tune.speed)
-                outUs += outFrames * 1_000_000L / frame.rate
-                songOutMs += outMs * tune.speed
                 if (outLen == 0) continue
+                val tunedFrames = outLen / ch
+                val tunedMs = tunedFrames * 1000f / frame.rate
+                val chunkSongMs = songOutMs
                 // 均衡器：关着就不经过（再开时滤波器从静止开始）
                 val eqGains = tune.eq
                 if (eqGains == null) equalizer = null
                 else (equalizer ?: Equalizer(ch, frame.rate).also { equalizer = it }).process(outPcm, outLen, eqGains)
-                EnvironmentAudio.process(outPcm, outLen, ch, frame.rate, outMs)
-                val data = ByteArray(outLen * 2)
-                for (k in 0 until outLen) {
-                    val v = outPcm[k].toInt()
+                EnvironmentAudio.process(outPcm, outLen, ch, frame.rate, tunedMs)
+                // 一起听成员：PCM 无感微调速（单人 / 房主 / 不在房间时完全旁路，不计算也不改样本）
+                if (driftCorrector == null && party.role == me.sorihiko.dango.party.ListenParty.Role.MEMBER) {
+                    driftCorrector = PcmDriftCorrector(ch, frame.rate)
+                }
+                var finalPcm = outPcm
+                var finalLen = outLen
+                var driftStep = 1.0
+                if (driftCorrector != null) {
+                    if (party.role != me.sorihiko.dango.party.ListenParty.Role.MEMBER) {
+                        driftCorrector.reset()
+                    } else if (state == State.PLAYING) {
+                        val expected = party.expectedPlaybackPosition(trackKey.orEmpty())
+                        if (expected != null) {
+                            // 本地位置取自声卡实际已播位置（JavaSoundOutput / GameAudioOutput 都已扣掉声卡缓冲里
+                            // 还没播出去的帧）；anchor 映射又包含 tunable 速度和当前微调速比例，
+                            // 所以 drift 始终表示“歌曲源时间轴”的误差，不会被微调速自身带偏。
+                            val drift = (positionMs - expected).toDouble()
+                            val corrected = driftCorrector.process(outPcm, outLen, drift)
+                            if (driftCorrector.hardSyncRequested) party.requestHardSync()
+                            finalPcm = corrected
+                            finalLen = driftCorrector.lastLength
+                            driftStep = driftCorrector.lastStep
+                        } else {
+                            driftCorrector.reset()
+                        }
+                    } else {
+                        driftCorrector.reset()
+                    }
+                }
+                if (finalLen == 0) continue
+                val finalFrames = finalLen / ch
+                // 声卡每放 1ms，歌曲时间走 tune.speed * step（step = 每输出帧消耗的输入帧数）
+                anchor(outUs, chunkSongMs, (tune.speed * driftStep).toFloat())
+                outUs += finalFrames * 1_000_000L / frame.rate
+                songOutMs += tunedMs * tune.speed
+                val data = ByteArray(finalLen * 2)
+                for (k in 0 until finalLen) {
+                    val v = finalPcm[k].toInt()
                     data[k * 2] = (v and 0xFF).toByte()
                     data[k * 2 + 1] = ((v shr 8) and 0xFF).toByte()
                 }
@@ -775,8 +972,8 @@ object MusicPlayer {
                     seekBaseMs = (decodedMs - frameMs).toLong()
                     // 新的输出从 0 开始计时
                     clearAnchors()
-                    anchor(0L, chunkSongMs, tune.speed)
-                    outUs = outFrames * 1_000_000L / frame.rate
+                    anchor(0L, chunkSongMs, (tune.speed * driftStep).toFloat())
+                    outUs = finalFrames * 1_000_000L / frame.rate
                     appliedVolume = -1f
                     if (reopened.lost) throw e
                     reopened.setVolume(volume)
@@ -807,6 +1004,11 @@ object MusicPlayer {
                 }
             }
         } finally {
+            if (gen == generation) {
+                hostStartArmed = false
+                hostStartInfo = null
+                partyStartWaitingGen = -1
+            }
             try { source?.close() } catch (_: Exception) {}
             if (line === out) line = null
             try {
@@ -830,6 +1032,8 @@ object MusicPlayer {
     }
 
     private fun stopLine() {
+        hostStartInfo = null
+        hostStartArmed = false
         val l = line
         line = null
         try {

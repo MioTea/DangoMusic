@@ -34,6 +34,12 @@ interface PartyTransport {
     /** 服务器时间（各人电脑时钟不一样，同步进度要用同一个时间） */
     fun serverNow(): Long
 
+    /** 最近一次对时样本的最小 RTT（毫秒；仅用于日志 / 诊断） */
+    val clockRttMs: Long get() = 0L
+
+    /** 最近一次对时的估计误差（半 RTT，毫秒；仅用于日志 / 诊断） */
+    val clockErrorMs: Long get() = 0L
+
     /** 写入时由服务器替换成它的当前时间的占位值 */
     fun serverTimestamp(): JsonElement
 

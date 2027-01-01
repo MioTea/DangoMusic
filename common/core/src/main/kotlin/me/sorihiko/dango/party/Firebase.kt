@@ -13,6 +13,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToLong
 
 /**
  * Firebase 的最小客户端（不用官方 SDK，直接走 REST）：
@@ -33,8 +34,12 @@ object Firebase : PartyTransport {
     @Volatile private var idToken: String = ""
     @Volatile private var refreshToken: String = ""
     @Volatile private var tokenExpiresAt = 0L
-    /** 服务器时间 - 本机时间 */
-    @Volatile private var clockOffset = 0L
+    /** 服务器时间 - 本机时间（毫秒，带小数；多轮最小 RTT 样本） */
+    @Volatile private var clockOffsetMs = 0.0
+    @Volatile override var clockRttMs: Long = 0L
+        private set
+    @Volatile override var clockErrorMs: Long = 0L
+        private set
 
     private val authFile get() = DangoMusic.instance.credentialDir.resolve("firebase_auth.json").toFile()
     private val endpoints: FirebaseEndpoints by lazy {
@@ -43,7 +48,7 @@ object Firebase : PartyTransport {
 
     override val route: PartyTransport.Route get() = endpoints.route
 
-    override fun serverNow(): Long = System.currentTimeMillis() + clockOffset
+    override fun serverNow(): Long = (System.currentTimeMillis() + clockOffsetMs).roundToLong()
 
     override fun serverTimestamp(): JsonElement = JsonParser().parse("""{".sv":"timestamp"}""")
 
@@ -115,14 +120,42 @@ object Firebase : PartyTransport {
         return true
     }
 
-    /** 写一个服务器时间戳再读回来，算出本机和服务器的时差 */
+    /**
+     * 写一个服务器时间戳再读回来，算出本机和服务器的时差。
+     * 连做 3 轮（间隔 40ms），每轮 RTT 用单调时钟量，(before + after) / 2 补偿，
+     * 取最小 RTT 样本（开销可接受：一次一起听歌房间每 60 秒重对时最多 3 次小写入）。
+     */
     override fun syncClock() {
         if (!ensureAuth()) return
-        val before = System.currentTimeMillis()
-        val res = put("clock/$uid", serverTimestamp())
-        val after = System.currentTimeMillis()
-        val server = try { res?.asLong } catch (_: Exception) { null } ?: return
-        clockOffset = server - (before + after) / 2
+        val samples = ArrayList<ClockSync.Sample>(3)
+        for (round in 0 until 3) {
+            if (round > 0) {
+                try {
+                    Thread.sleep(40)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            val beforeWall = System.currentTimeMillis()
+            val beforeNano = System.nanoTime()
+            val res = put("clock/$uid", serverTimestamp())
+            val afterNano = System.nanoTime()
+            val server = try { res?.asLong } catch (_: Exception) { null } ?: continue
+            samples += ClockSync.sample(beforeWall, beforeNano, afterNano, server)
+        }
+        val best = ClockSync.chooseBest(samples)
+        if (best == null) {
+            DangoLogger.warn("Listen Together: Firebase clock sync failed ({} samples)", samples.size)
+            return
+        }
+        clockOffsetMs = best.offsetMs
+        clockRttMs = best.rttMs.roundToLong()
+        clockErrorMs = best.errorMs.roundToLong()
+        DangoLogger.info(
+            "Listen Together: Firebase clock offset={}ms (min rtt={}ms, est error=+/-{}ms, {}/3 rounds)",
+            clockOffsetMs.roundToLong(), clockRttMs, clockErrorMs, samples.size,
+        )
     }
 
     // ---------------------------------------------------------------- 数据库
