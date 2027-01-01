@@ -111,8 +111,8 @@ internal object KugouLite {
         val letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         params["dfid"] = (0 until 24).map { letters[random.nextInt(letters.length)] }.joinToString("")
         params.putAll(mapOf("album_id" to track.albumId.ifEmpty { "0" }, "area_code" to "1", "hash" to hash, "ssa_flag" to "is_fromtrack",
-            "version" to URL_VERSION, "page_id" to "967177915", "quality" to quality, "album_audio_id" to "0", "behavior" to "play",
-            "pid" to "411", "cmd" to "26", "pidversion" to "3001", "IsFreePart" to "0", "ppage_id" to "356753938,823673182,967485191",
+            "version" to URL_VERSION, "page_id" to "967177915", "quality" to quality, "album_audio_id" to (track.albumAudioId.ifEmpty { "0" }), "behavior" to "play",
+            "pid" to "411", "cmd" to "26", "pidversion" to "3001", "IsFreePart" to "0", "ppage_id" to "356753938",
             "cdnBackup" to "1", "module" to "", "clientver" to URL_VERSION))
         params["key"] = md5(hash + URL_KEY_SALT + APP_ID + params.getValue("mid") + account.userId)
         params["signature"] = sign(SIGN_SALT, params, "")
