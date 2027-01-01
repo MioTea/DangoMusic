@@ -16,7 +16,7 @@ public class DangoMusicFabric implements ClientModInitializer {
     public void onInitializeClient() {
         ModernKeyBindings.register(KeyMappingHelper::registerKeyMapping);
         ModernDango.start();
-        PartyNetwork.register();
+        PartyNetwork.registerClient();
         ClientTickEvents.START_CLIENT_TICK.register(client -> ModernDango.tick());
     }
 }
