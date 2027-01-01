@@ -10,6 +10,8 @@ displayName="Dango Music"
 authors="Sorihiko"
 displayURL="https://github.com/Sorihiko/DangoMusic"
 logoFile="assets/dangomusic/icon.png"
+# 双端可选：客户端和服务器均可单独安装，未装此 mod 的玩家也能正常进服
+displayTest="IGNORE_ALL_VERSION"
 description='''
 A NetEase Cloud Music player inside Minecraft: liquid-glass player, 3D lyrics, song card, Dynamic Island and Listen Together.
 '''
@@ -22,11 +24,11 @@ modId="neoforge"
 type="required"
 versionRange="[21.11,)"
 ordering="NONE"
-side="CLIENT"
+side="BOTH"
 
 [[dependencies.dangomusic]]
 modId="minecraft"
 type="required"
 versionRange="${minecraft_range}"
 ordering="NONE"
-side="CLIENT"
+side="BOTH"

@@ -11,6 +11,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.network.event.RegisterClientPayloadHandlersEvent;
 import net.neoforged.neoforge.common.NeoForge;
@@ -19,11 +20,12 @@ import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
+import net.neoforged.neoforge.server.ServerLifecycleHooks;
 
 import java.util.UUID;
 
 /**
- * 一起听歌经当前服务器同步的网络包（局域网 / 内网穿透联机时，服务器就是房主的游戏）。
+ * 一起听歌经当前服务器同步的网络包（专用服、局域网 / 内网穿透联机均可）。
  * 只负责把一段段文字收发出去，拆包、拼包和房间数据都在 {@link PartyNet}。
  * 通道是可选的：没装这个 mod 的玩家照样能进服务器，只是不会走这条路。
  */
@@ -49,22 +51,21 @@ final class PartyNetwork {
         if (registered) return;
         registered = true;
         modBus.addListener(PartyNetwork::onRegister);
-        modBus.addListener(PartyNetwork::onRegisterClient);
+        if (FMLEnvironment.getDist().isClient()) {
+            Client.register(modBus);
+        }
         NeoForge.EVENT_BUS.addListener(PartyNetwork::onLoggedOut);
         NeoForge.EVENT_BUS.addListener(PartyNetwork::onServerStopped);
-        NeoForge.EVENT_BUS.addListener(PartyNetwork::onClientLoggingOut);
         PartyNet.INSTANCE.setLink(new PartyNet.Link() {
             @Override
             public boolean toServer(String frame) {
-                ClientPacketListener connection = Minecraft.getInstance().getConnection();
-                if (connection == null || !connection.hasChannel(Frame.TYPE)) return false;
-                net.neoforged.neoforge.client.network.ClientPacketDistributor.sendToServer(new Frame(frame));
-                return true;
+                return FMLEnvironment.getDist().isClient() && Client.toServer(frame);
             }
 
             @Override
             public void toPlayer(UUID player, String frame) {
-                MinecraftServer server = Minecraft.getInstance().getSingleplayerServer();
+                // 集成服和专用服都从这里拿到当前服务器；Minecraft.getInstance() 只能在客户端用
+                MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
                 ServerPlayer p = server == null ? null : server.getPlayerList().getPlayer(player);
                 if (p != null && p.connection.hasChannel(Frame.TYPE)) PacketDistributor.sendToPlayer(p, new Frame(frame));
             }
@@ -73,11 +74,6 @@ final class PartyNetwork {
 
     private static void onRegister(RegisterPayloadHandlersEvent event) {
         event.registrar("1").optional().playBidirectional(Frame.TYPE, Frame.CODEC, PartyNetwork::onFrame);
-    }
-
-    /** 这个版本的 NeoForge：服务器发来的包要在客户端单独登记处理方法，不然游戏启动时直接报错 */
-    private static void onRegisterClient(RegisterClientPayloadHandlersEvent event) {
-        event.register(Frame.TYPE, (frame, context) -> PartyNet.clientReceived(frame.data()));
     }
 
     private static void onFrame(Frame frame, IPayloadContext context) {
@@ -93,7 +89,27 @@ final class PartyNetwork {
         PartyNet.serverStopped();
     }
 
-    private static void onClientLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
-        PartyNet.clientDisconnected();
+    /** 仅客户端使用的类和事件，单独隔离以免专用服加载客户端类 */
+    private static final class Client {
+        static void register(IEventBus modBus) {
+            modBus.addListener(Client::onRegisterClient);
+            NeoForge.EVENT_BUS.addListener(Client::onClientLoggingOut);
+        }
+
+        /** 这个版本的 NeoForge：服务器发来的包要在客户端单独登记处理方法，不然游戏启动时直接报错 */
+        private static void onRegisterClient(RegisterClientPayloadHandlersEvent event) {
+            event.register(Frame.TYPE, (frame, context) -> PartyNet.clientReceived(frame.data()));
+        }
+
+        static boolean toServer(String frame) {
+            ClientPacketListener connection = Minecraft.getInstance().getConnection();
+            if (connection == null || !connection.hasChannel(Frame.TYPE)) return false;
+            net.neoforged.neoforge.client.network.ClientPacketDistributor.sendToServer(new Frame(frame));
+            return true;
+        }
+
+        private static void onClientLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+            PartyNet.clientDisconnected();
+        }
     }
 }
