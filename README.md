@@ -9,9 +9,11 @@
 > - FLAC 尾帧容错 / 单曲循环修复（`9a8b748`，参考上游 issue 104）
 > - NeoForge 26.1.2 / 26.2 / 26.3 专用服务器「一起听歌」修复（`14b7b7b`，参考上游 PR 108）
 > - 26.3 Vulkan 离屏窗口 16×16 修复（`91030ed`，参考上游 PR 107）
+> - 26.4 / 26.4.1 Fabric / NeoForge 目标支持（`7665dd3`，参考上游 PR 102，贡献者 `sweetljk`）
+> - NeoForge 26.4 / 26.4.1 专用服务器「一起听歌」修复（`b93c0f7`）
 >
 > **致谢**
-> 感谢原作者 `Sorihiko` 以及上游贡献者 `shamate-tv`（PR 108）、`kuxiaole`（PR 107）、`2783070027`（issue 103、issue 104）。
+> 感谢原作者 `Sorihiko` 以及上游贡献者 `shamate-tv`（PR 108）、`kuxiaole`（PR 107）、`2783070027`（issue 103、issue 104）、`sweetljk`（PR 102）。
 
 <p align="center"><img src="docs/logo.png" alt="Dango Music" width="220"></p>
 
