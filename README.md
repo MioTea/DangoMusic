@@ -20,7 +20,8 @@
 > - NeoForge 1.21.1 / 1.21.10 / 1.21.11 专用服务器「一起听歌」修复（`ae1f046`，参考上游 PR 108）
 > - 全版本 Fabric（1.20.1 / 1.21.1 / 1.21.10 / 1.21.11 / 26.1.2 / 26.2 / 26.3 / 26.4 / 26.4.1）专用服务器「一起听歌」通道修复（独立 main 入口、客户端类隔离、复合 Link 转发）
 > - 全部 18 个目标（1.20.1 → 26.4.1，Fabric / Forge / NeoForge）均已具备专用服务器「一起听歌」通道
-> - `version.properties` 同步为 `1.8.4`（jar 内 `fabric.mod.json` / `mods.toml` / `neoforge.mods.toml` / `dangomusic-build.properties` 统一显示 `1.8.4`）
+> - `1.9.0` 一起听歌精准同步：NTP 式多轮最小 RTT 对时（`ServerTransport` 7 轮 / `Firebase` 3 轮，纳秒测 RTT，并每 60 秒后台重对时）、事件驱动 100ms 跟随循环与本地操作即时通知、`startAt` 卡点齐播（可选字段，兼容旧版 1.8.x 房间协议与旧 Firebase 规则回退）、解码链路 PCM 线性插值无感微调速（20ms 死区 / ±0.5%–2% 限幅 / 350ms 硬 seek）
+> - `version.properties` 同步为 `1.9.0`（jar 内 `fabric.mod.json` / `mods.toml` / `neoforge.mods.toml` / `dangomusic-build.properties` 统一显示 `1.9.0`）
 >
 > **致谢**
 > 感谢原作者 `Sorihiko` 以及上游贡献者 `shamate-tv`（PR 108）、`kuxiaole`（PR 107）、`2783070027`（issue 103、issue 104）、`sweetljk`（PR 102）。
@@ -143,6 +144,7 @@
           "pos": { ".validate": "newData.isNumber()" },
           "playing": { ".validate": "newData.isBoolean()" },
           "at": { ".validate": "newData.isNumber()" },
+          "startAt": { ".validate": "newData.isNumber()" },
           "$other": { ".validate": false }
         },
         "req": {
