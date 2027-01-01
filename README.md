@@ -1,6 +1,12 @@
 > [!IMPORTANT]
 > **非官方修改版（Unofficial Fork）**
 >
+> **本 fork 仓库的 bug 不要提交到原作者仓库！**
+>
+> **本 fork 仓库的 bug 不要提交到原作者仓库！**
+>
+> **本 fork 仓库的 bug 不要提交到原作者仓库！**
+>
 > 本仓库是 [Sorihiko/DangoMusic](https://github.com/Sorihiko/DangoMusic) 的非官方修改版 fork，基于上游 **v1.8.0**（提交 `a104312`），继续以 **GPL-3.0** 协议开源（原 `LICENSE` 文件保持不变）。原作者与版权归 **Sorihiko** 及各贡献者所有；原版问题仍以上游仓库为准，本 fork 的修改不代表上游。
 >
 > **本 fork 的修改（日期：2027-01-01）**
