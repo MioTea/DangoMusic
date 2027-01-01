@@ -8,20 +8,23 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.server.ServerStoppedEvent;
+import net.minecraftforge.fml.loading.FMLEnvironment;
 import net.minecraftforge.network.NetworkEvent;
 import net.minecraftforge.network.NetworkRegistry;
 import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
+import net.minecraftforge.server.ServerLifecycleHooks;
 
 import java.util.UUID;
 import java.util.function.Supplier;
 
 /**
- * 一起听歌经当前服务器同步的网络包（局域网 / 内网穿透联机时，服务器就是房主的游戏）。
+ * 一起听歌经当前服务器同步的网络包（专用服、局域网 / 内网穿透联机均可）。
  * 只负责把一段段文字收发出去，拆包、拼包和房间数据都在 {@link PartyNet}。
  * 通道是可选的：没装这个 mod 的玩家照样能进服务器，只是不会走这条路。
  */
@@ -46,8 +49,12 @@ final class PartyNetwork {
         static void handle(Frame frame, Supplier<NetworkEvent.Context> supplier) {
             NetworkEvent.Context context = supplier.get();
             ServerPlayer sender = context.getSender();
-            if (sender != null) PartyNet.serverReceived(sender.getUUID(), frame.data());
-            else PartyNet.clientReceived(frame.data());
+            if (sender != null) {
+                UUID senderId = sender.getUUID();
+                context.enqueueWork(() -> PartyNet.serverReceived(senderId, frame.data()));
+            } else {
+                PartyNet.clientReceived(frame.data());
+            }
             context.setPacketHandled(true);
         }
     }
@@ -61,21 +68,22 @@ final class PartyNetwork {
         CHANNEL.registerMessage(0, Frame.class, Frame::encode, Frame::decode, Frame::handle);
         MinecraftForge.EVENT_BUS.addListener(PartyNetwork::onLoggedOut);
         MinecraftForge.EVENT_BUS.addListener(PartyNetwork::onServerStopped);
-        MinecraftForge.EVENT_BUS.addListener(PartyNetwork::onClientLoggingOut);
+        if (FMLEnvironment.dist == Dist.CLIENT) {
+            Client.register();
+        }
         PartyNet.INSTANCE.setLink(new PartyNet.Link() {
             @Override
             public boolean toServer(String frame) {
-                ClientPacketListener connection = Minecraft.getInstance().getConnection();
-                if (connection == null || !CHANNEL.isRemotePresent(connection.getConnection())) return false;
-                CHANNEL.sendToServer(new Frame(frame));
-                return true;
+                return FMLEnvironment.dist == Dist.CLIENT && Client.toServer(frame);
             }
 
             @Override
             public void toPlayer(UUID player, String frame) {
-                MinecraftServer server = Minecraft.getInstance().getSingleplayerServer();
+                MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
                 ServerPlayer p = server == null ? null : server.getPlayerList().getPlayer(player);
-                if (p != null && CHANNEL.isRemotePresent(p.connection.connection)) CHANNEL.send(PacketDistributor.PLAYER.with(() -> p), new Frame(frame));
+                if (p != null && CHANNEL.isRemotePresent(p.connection.connection)) {
+                    CHANNEL.send(PacketDistributor.PLAYER.with(() -> p), new Frame(frame));
+                }
             }
         });
     }
@@ -88,7 +96,21 @@ final class PartyNetwork {
         PartyNet.serverStopped();
     }
 
-    private static void onClientLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
-        PartyNet.clientDisconnected();
+    /** 仅客户端使用的类和事件，单独隔离以免专用服加载客户端类 */
+    private static final class Client {
+        static void register() {
+            MinecraftForge.EVENT_BUS.addListener(Client::onClientLoggingOut);
+        }
+
+        static boolean toServer(String frame) {
+            ClientPacketListener connection = Minecraft.getInstance().getConnection();
+            if (connection == null || !CHANNEL.isRemotePresent(connection.getConnection())) return false;
+            CHANNEL.sendToServer(new Frame(frame));
+            return true;
+        }
+
+        private static void onClientLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+            PartyNet.clientDisconnected();
+        }
     }
 }

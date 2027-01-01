@@ -27,7 +27,7 @@ import net.minecraftforge.fml.loading.FMLEnvironment;
 public class DangoMusicForge {
 
     public DangoMusicForge() {
-        // 纯客户端 mod：在服务器上什么都不做
+        PartyNetwork.register();
         if (FMLEnvironment.dist == Dist.CLIENT) {
             Client.init();
         }
@@ -38,7 +38,6 @@ public class DangoMusicForge {
         static void init() {
             FMLJavaModLoadingContext.get().getModEventBus().addListener(Client::onRegisterKeys);
             ModernDango.start();
-            PartyNetwork.register();
             MinecraftForge.EVENT_BUS.addListener(Client::onClientTick);
             MinecraftForge.EVENT_BUS.addListener(Client::onPlaySound);
             MinecraftForge.EVENT_BUS.addListener(Client::onRenderLevel);
