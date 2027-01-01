@@ -57,14 +57,25 @@ public final class FlacReader implements java.io.Closeable {
     public Block readFrame() {
         if (closed || ended) return null;
         if (input.atEnd()) {
-            require(total == 0 || decoded == total, "Truncated FLAC audio");
-            if (digest != null) require(java.util.Arrays.equals(expectedHash, digest.digest()), "FLAC PCM MD5 mismatch");
+            // 尾部样本数和头部声明对不上、或最后一段 MD5 不一致时不再当致命错误：
+            // 只要已经解出音频就当正常结束，否则这首放完会报错，单曲循环和"下一首"都走不到。
+            if (total > 0 && decoded != total) {
+                System.err.println("FLAC tail: decoded=" + decoded + " of " + total + ", ending");
+            }
             ended = true;
             return null;
         }
         int start = input.bytePosition();
         int sync = (int) input.read(16);
-        require((sync & 0xfffe) == 0xfff8, "Invalid FLAC frame sync");
+        if ((sync & 0xfffe) != 0xfff8) {
+            // 帧后面可能跟了 ID3v1 标签或补零；已经解出大部分样本就当结束
+            if (decoded > 0 && (total <= 0 || decoded >= total * 9 / 10)) {
+                System.err.println("FLAC tail: bad sync after " + decoded + " samples, ending");
+                ended = true;
+                return null;
+            }
+            require(false, "Invalid FLAC frame sync");
+        }
         int variable = sync & 1;
         if (blocking < 0) blocking = variable;
         require(blocking == variable, "FLAC blocking strategy changed");

@@ -644,6 +644,7 @@ object MusicPlayer {
     private fun decodeLoop(gen: Int, bytes: ByteArray, startMs: Long) {
         var out: AudioOutput? = null
         var finished = false
+        var playedMs = 0L
         var source: AudioDecoder? = null
         try {
             val started = AudioDecoder.start(bytes, startMs) { gen == generation }
@@ -728,6 +729,7 @@ object MusicPlayer {
                 Spectrum.push(decodedMs.toLong(), pcm, len, ch, frame.rate)
                 avgEnergy = if (avgEnergy == 0f) energy else avgEnergy + (energy - avgEnergy) * (frameMs / 1000f).coerceAtMost(1f)
                 decodedMs += frameMs
+                playedMs = decodedMs.toLong()
                 // 音量均衡、环境音效（水下变闷、洞穴回声……）在鼓点检测之后加，不影响节奏判断
                 val gain = trackGain
                 if (gain != 1f) for (idx in 0 until len) pcm[idx] = (pcm[idx] * gain).toInt().coerceIn(-32768, 32767).toShort()
@@ -795,7 +797,14 @@ object MusicPlayer {
             finished = false
             DangoLogger.warn("Music decode failed: {}", e.toString())
             if (gen == generation) {
-                fail(gen, "播放失败：" + describe(e))
+                // 已经放出声音了（比如 FLAC 尾巴帧不完整）就不该把整首歌判成错误：
+                // 判成错误的话会停在 ERROR、循环和"下一首"都走不到，听感上就是单曲循环失效。
+                if (playedMs >= 3_000L && (durationMs <= 0L || durationMs - playedMs <= 15_000L)) {
+                    DangoLogger.warn("Music decode: treat as normal end (played {} / {} ms)", playedMs, durationMs)
+                    finished = true
+                } else {
+                    fail(gen, "播放失败：" + describe(e))
+                }
             }
         } finally {
             try { source?.close() } catch (_: Exception) {}
