@@ -9,6 +9,7 @@ import me.sorihiko.dango.music.MusicScreen
 import me.sorihiko.dango.music.MusicSource
 import me.sorihiko.dango.music.MusicSources
 import me.sorihiko.dango.music.NativeAccounts
+import me.sorihiko.dango.music.LocalMusic
 import me.sorihiko.dango.music.NeteaseApi
 import me.sorihiko.dango.party.ListenParty
 import me.sorihiko.dango.platform.Keys
@@ -217,7 +218,8 @@ internal class TopBar(private val screen: MusicScreen) {
     }
 
     private fun loggedIn(source: MusicSource): Boolean =
-        if (source == MusicSource.NETEASE) NeteaseApi.loggedIn else NativeAccounts.get(source) != null
+        if (source == MusicSource.LOCAL) false
+        else if (source == MusicSource.NETEASE) NeteaseApi.loggedIn else NativeAccounts.get(source) != null
 
     /**
      * 账号：头像 + 昵称（没登录时是"登录"），右边是当前音源，点开菜单切换音源 / 退出登录。
@@ -225,6 +227,7 @@ internal class TopBar(private val screen: MusicScreen) {
      */
     private fun drawAccount(right: Float, y: Float, h: Float, showName: Boolean): Float {
         val source = MusicSources.selected
+        if (source == MusicSource.LOCAL) return drawLocalAccount(right, y, h, showName)
         val native = source != MusicSource.NETEASE
         val account = if (native) NativeAccounts.get(source) else null
         val logged = if (native) account != null else NeteaseApi.loggedIn
@@ -274,6 +277,41 @@ internal class TopBar(private val screen: MusicScreen) {
                 menuOpen = false
                 screen.login.open()
             }
+        }
+        return ub.x
+    }
+
+    /** 本地音乐没有登录态：账号区变成“本地音乐 · 目录数量”，点它打开目录管理。 */
+    private fun drawLocalAccount(right: Float, y: Float, h: Float, showName: Boolean): Float {
+        LocalMusic.ensureLoaded()
+        val chipLabel = I18n.text("Local files")
+        val chipW = ui.width(chipLabel, 10f, Theme.FONT_MEDIUM) + 26f
+        val name = if (LocalMusic.folders.isEmpty()) I18n.text("Set up folders")
+            else I18n.text("Local music") + " · " + LocalMusic.tracks.size
+        val shownName = if (showName) ui.trim(name, 132f, 12f, Theme.FONT_SEMIBOLD) else ""
+        val nameW = if (shownName.isEmpty()) 0f else ui.width(shownName, 12f, Theme.FONT_SEMIBOLD) + 8f
+        val w = 4f + 24f + (if (nameW > 0f) nameW + 9f else 7f) + chipW + 5f
+        val ub = LayoutBounds(right - w, y, w, h)
+        accountRect = ub
+        ui.card(ub, Theme.CARD, h / 2f)
+        val av = LayoutBounds(ub.x + 4f, y + (h - 24f) / 2f, 24f, 24f)
+        val chip = LayoutBounds(ub.right - chipW - 5f, y + (h - 22f) / 2f, chipW, 22f)
+        ui.card(chip, if (menuOpen || ui.hover(chip)) Theme.CARD_HOVER else Theme.CARD, 11f)
+        ui.text(chipLabel, chip.x + 8f, chip.y + 7f, 10f, if (menuOpen) Theme.TEXT_PRIMARY else Theme.TEXT_SECONDARY, Theme.FONT_MEDIUM)
+        ui.icon("⇄", chip.right - 10f, chip.y + 11f, 10f, Theme.TEXT_SECONDARY)
+        chipRect = chip
+        menuRects += chip
+        ui.hits += chip to { menuOpen = !menuOpen }
+
+        val who = LayoutBounds(ub.x, y, chip.x - 4f - ub.x, h)
+        if (ui.hover(who)) ui.card(who, Theme.CARD_HOVER, h / 2f)
+        ui.ctx.drawShape(av, ShapeStyle(Theme.TRACK, 12f))
+        ui.icon("♫", av.x + 12f, av.y + 12f, 11f, Theme.TEXT_PRIMARY)
+        if (shownName.isNotEmpty()) ui.text(shownName, av.right + 8f, y + h / 2f - 12f * 0.39f - 0.5f, 12f,
+            if (LocalMusic.folders.isEmpty()) RED else Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
+        ui.hits += who to {
+            menuOpen = false
+            screen.openLocalMusic()
         }
         return ub.x
     }

@@ -309,7 +309,8 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
         // 先取走，免得落进最后的 Hotkeys 组
         val updates = player.take(listOf("checkUpdates"))
         val language = player.take(listOf("language"))
-        val playback = player.take(listOf("volume", "audioQuality", "normalize", "audioOutput"))
+        val playback = player.take(listOf("volume", "audioQuality", "normalize", "audioOutput", "mediaKeys"))
+        val partySync = player.take(listOf("partySyncBadge"))
         val environment = player.take(listOf("envAudio", "envRain", "envStrength", "envRays"))
         // 别的播放器只在 Windows 10+ 读得到，其它系统不显示
         val otherPlayers = player.take(listOf("systemMedia", "systemMediaOffset"))
@@ -322,6 +323,7 @@ internal class SettingsPage(private val screen: MusicScreen, private val module:
             )),
             Section("Playback", "Volume, quality and sound effects", listOfNotNull(
                 Group("Player", "Volume and quality", player.m, false, playback),
+                Group("Listen Together", "Room sync", player.m, false, partySync),
                 Group("Environment audio", "Sound around you", player.m, false, environment),
                 otherPlayers?.let { Group("Other players", "Windows media", player.m, false, it) },
             )),

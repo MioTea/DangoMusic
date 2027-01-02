@@ -41,7 +41,7 @@ internal class PlayerBar(private val screen: MusicScreen, private val module: Ne
     private var subtitleAt = 0L
     private var lastSkipNotice = 0L
     private var lastBlockedNotice = 0L
-    private var failedMembers = emptySet<String>()
+    private var lastFailureNoticeId = 0L
     private var progRect = LayoutBounds()
     /** 小喇叭按钮、弹出的音量条（没弹出是空的）、条里那道竖槽 */
     private var volBtn = LayoutBounds()
@@ -106,13 +106,13 @@ internal class PlayerBar(private val screen: MusicScreen, private val module: Ne
             if (skipAt != 0L && remaining > 0L) Library.showTemporaryStatus(
                 I18n.text("This song could not be played. Skipped to the next song."), remaining / 1_000_000L)
         }
-        val failures = me.sorihiko.dango.party.ListenParty.members.filter {
-            it.failedTrack.isNotEmpty() && it.failedTrack == key
-        }.map { it.uid + ":" + it.failedTrack }.toSet()
-        if ((failures - failedMembers).isNotEmpty()) {
-            Library.showTemporaryStatus(I18n.text("Someone in the room cannot play this song. Check the room member list; account access, region or network may be the cause."), 8_000L)
+        val notice = me.sorihiko.dango.party.ListenParty.failureNotice
+        if (notice != null && notice.id != lastFailureNoticeId) {
+            lastFailureNoticeId = notice.id
+            val text = if (notice.count > 1) I18n.format("%d members cannot play \"%s\"", notice.count, notice.trackName)
+                else I18n.format("%s cannot play \"%s\"", notice.memberName, notice.trackName)
+            Library.showTemporaryStatus(text, 8_000L)
         }
-        failedMembers = failures
     }
 
     /** 收起播放栏上弹出的小面板 */

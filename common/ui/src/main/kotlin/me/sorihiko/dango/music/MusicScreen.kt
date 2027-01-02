@@ -11,6 +11,7 @@ import me.sorihiko.dango.musicui.HomePage
 import me.sorihiko.dango.musicui.Library
 import me.sorihiko.dango.musicui.TrackMenu
 import me.sorihiko.dango.musicui.LoginDialog
+import me.sorihiko.dango.musicui.LocalMusicDialog
 import me.sorihiko.dango.musicui.Accent
 import me.sorihiko.dango.musicui.NowPlaying
 import me.sorihiko.dango.musicui.Page
@@ -68,6 +69,7 @@ class MusicScreen(
     /** 歌曲列表的右键菜单（画在所有东西最上面） */
     internal val trackMenu = TrackMenu(ui)
     internal val login = LoginDialog(this)
+    internal val localMusic = LocalMusicDialog(this)
     internal val grid = GridPage(this)
     private val artistPage = ArtistPage(this)
     private val party = PartyPage(this)
@@ -75,7 +77,8 @@ class MusicScreen(
 
     /** 有输入框在打字（搜索、筛选、房间码、代理、设置里改数值 / 颜色）：平台层据此让系统输入法可用 */
     val textInputActive: Boolean
-        get() = top.searchFocused || tracks.filterFocused || rail.filterFocused || party.codeFocused || party.proxyFocused || settings.editing
+        get() = top.searchFocused || tracks.filterFocused || rail.filterFocused || party.codeFocused || party.proxyFocused ||
+            settings.editing || localMusic.inputFocused
     private val bar = PlayerBar(this, module)
     private val np = NowPlaying(this, bar)
     private val home = HomePage(this, bar)
@@ -88,6 +91,7 @@ class MusicScreen(
     private var lastNanos = 0L
     /** 换页（含换歌单 / 新搜索 / 换歌手）就重新播入场动画；设置换标签、列表↔封面墙不算 */
     private var pageKey = ""
+    private var lastLocalVersion = -1
 
     /** 界面打开时调用 */
     fun opened() {
@@ -124,6 +128,11 @@ class MusicScreen(
     internal fun selectSource(source: MusicSource) {
         if (source == MusicSources.selected) return
         module.selectSource(source)
+        if (source == MusicSource.LOCAL) {
+            ScreenState.libraryTab = 0
+            LocalMusic.ensureLoaded()
+            if (LocalMusic.folders.isEmpty()) localMusic.open()
+        }
         NativeAccounts.refreshProfile(source)
         top.searchText = ""
         top.searchFocused = false
@@ -272,6 +281,10 @@ class MusicScreen(
     }
 
     /** 展开"正在播放"页（没有歌时不展开） */
+    internal fun openLocalMusic() = localMusic.open()
+
+    internal fun syncBadgeEnabled(): Boolean = module.syncBadgeEnabled()
+
     internal fun openNowPlaying() {
         if (MusicPlayer.shownTrack == null) return
         bar.closePanels()
@@ -318,6 +331,7 @@ class MusicScreen(
         rail.filterFocused = false
         party.codeFocused = false
         party.commitProxy()
+        localMusic.inputFocused = false
     }
 
     // ---------------------------------------------------------------- 绘制
@@ -366,6 +380,10 @@ class MusicScreen(
             tracks.tick()
             artistPage.tick()
             settings.tick()
+            if (LocalMusic.version != lastLocalVersion) {
+                lastLocalVersion = LocalMusic.version
+                if (MusicSources.selected == MusicSource.LOCAL) Library.refreshLocal()
+            }
 
             ui.hits.clear()
             ui.rightHits.clear()
@@ -399,6 +417,14 @@ class MusicScreen(
                 ctx.pushScale(scale, scale, 1f)
                 ctx.pushOpacity(alpha)
                 login.draw()
+                ctx.popOpacity()
+                ctx.popTransform()
+                ui.mt.flush(scale)
+            }
+            if (localMusic.visible) {
+                ctx.pushScale(scale, scale, 1f)
+                ctx.pushOpacity(alpha)
+                localMusic.draw()
                 ctx.popOpacity()
                 ctx.popTransform()
                 ui.mt.flush(scale)
@@ -761,6 +787,10 @@ class MusicScreen(
             login.mouseClicked(mx, my, mouseButton)
             return
         }
+        if (localMusic.visible) {
+            localMusic.mouseClicked(mx, my, mouseButton)
+            return
+        }
         // 右键菜单开着：点到外面（左键右键都算）只是关掉它
         if (trackMenu.mouseDown(mx, my)) return
         // 点在菜单里：只交给菜单（不让底下的播放栏、滚动条、窗口边缘先接走），右键不返回上一页
@@ -834,7 +864,7 @@ class MusicScreen(
             tracks.scrollbarDrag((platform.mouseY / ui.scale).toInt())
             return
         }
-        if (login.visible) return
+        if (login.visible || localMusic.visible) return
         if (np.open) np.mouseDrag(ui.mx) else {
             bar.mouseDrag(ui.mx, ui.my)
             home.mouseDrag(ui.mx)
@@ -854,7 +884,7 @@ class MusicScreen(
     /** 滚轮：[wheel] 正数向上；(x, y) 是滚动时鼠标的窗口像素位置 */
     fun scroll(wheel: Int, x: Int, y: Int) {
         if (closingAt != 0L || closed) return
-        if (wheel == 0 || login.visible) return
+        if (wheel == 0 || login.visible || localMusic.visible) return
         val lx = (x / ui.scale).toInt()
         val ly = (y / ui.scale).toInt()
         // 按住 Ctrl 滚得快十倍
@@ -887,6 +917,7 @@ class MusicScreen(
             login.keyTyped(keyCode)
             return
         }
+        if (localMusic.keyTyped(typedChar, keyCode)) return
         // 右键菜单开着：Esc / 退格先关掉它
         if (trackMenu.open && (keyCode == Keys.ESCAPE || keyCode == Keys.BACK)) {
             trackMenu.close()

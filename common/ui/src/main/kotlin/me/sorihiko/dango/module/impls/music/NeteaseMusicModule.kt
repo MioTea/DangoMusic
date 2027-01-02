@@ -21,6 +21,9 @@ import me.sorihiko.dango.music.NeteaseApi
 import me.sorihiko.dango.music.MusicSources
 import me.sorihiko.dango.music.MusicSource
 import me.sorihiko.dango.music.SystemMedia
+import me.sorihiko.dango.music.LocalMusic
+import me.sorihiko.dango.music.MediaKeys
+import me.sorihiko.dango.music.MediaKeyService
 import me.sorihiko.dango.platform.Keys
 import me.sorihiko.dango.platform.allowedPlayerKey
 import me.sorihiko.dango.platform.PlayerAction
@@ -35,7 +38,7 @@ import me.sorihiko.dango.update.UpdateChecker
 class NeteaseMusicModule : Module() {
 
     @ModuleValue("Music source", "Select a music provider")
-    private val musicSource = IntValue(0, 2, 0)
+    private val musicSource = IntValue(0, 3, 0)
 
     fun selectSource(source: MusicSource) {
         musicSource.setValue(source.ordinal)
@@ -155,6 +158,12 @@ class NeteaseMusicModule : Module() {
     @ModuleValue("Check for updates", "Look for a newer release on GitHub once per launch and remind you")
     val checkUpdates = BooleanValue(true)
 
+    @ModuleValue("Media keys", "Use keyboard media keys (play / pause, previous, next)")
+    private val mediaKeys = BooleanValue(true)
+
+    @ModuleValue("Show sync diagnostics", "Show a small sync diagnostics badge inside Listen Together rooms")
+    private val partySyncBadge = BooleanValue(true)
+
     private val keyBindings by lazy {
         listOf(
             PlayerKeyBinding(PlayerAction.OPEN, openKey), PlayerKeyBinding(PlayerAction.PAUSE, keyPause),
@@ -192,12 +201,17 @@ class NeteaseMusicModule : Module() {
     }
 
     override fun onDisable() {
+        MediaKeys.enabled = false
+        MediaKeyService.stop()
         MusicPlayer.stop()
     }
 
     fun setVolume(v: Float) {
         volume.setValue(v)
     }
+
+    fun mediaKeysEnabled(): Boolean = mediaKeys.get()
+    fun syncBadgeEnabled(): Boolean = partySyncBadge.get()
 
     private fun changeVolume(d: Float) {
         volume.setValue((volume.value + d).coerceIn(0f, 1f))
@@ -324,9 +338,12 @@ class NeteaseMusicModule : Module() {
     fun onTick(e: TickEvent) {
         // 即使播放器被关闭，也要初始化并保存界面语言。
         applyLanguage()
-        MusicSources.selected = MusicSource.values()[musicSource.value]
+        MusicSources.selected = MusicSource.values()[musicSource.value.coerceIn(0, MusicSource.values().size - 1)]
         DangoMusic.instance.platform.syncKeyBindings(keyBindings)
         UpdateChecker.tick(checkUpdates.get())
+        LocalMusic.ensureLoaded()
+        MediaKeys.enabled = enabled && mediaKeys.get()
+        MediaKeyService.update(MediaKeys.enabled, MusicPlayer.shownActive)
         // 别的播放器：开关变了才启动 / 关掉后台读取
         SystemMedia.enabled = enabled && systemMedia.get()
         SystemMedia.offsetMs = systemMediaOffset.value.toLong()

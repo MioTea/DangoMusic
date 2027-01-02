@@ -77,6 +77,53 @@ object ServerTransport : PartyTransport {
     /** 上次打招呼成功了（界面显示用，不会发请求） */
     val connected: Boolean get() = hello == true
 
+    /**
+     * 当前服务器上的活跃房间摘要（只读）。
+     * 旧版服务端不认识 listRooms 会返回 400：这里识别为 [RoomListResult.Unsupported]，
+     * 界面退回手动输入房间码，不抛异常也不影响一起听歌本身。
+     */
+    fun listRooms(): RoomListResult {
+        if (!connected) return RoomListResult.Failed
+        val r = request(JsonObject().apply { addProperty("op", "listRooms") })
+        if (r == null) {
+            return if (lastStatus in setOf(400, 403, 404, 405, 501)) RoomListResult.Unsupported
+            else RoomListResult.Failed
+        }
+        val arr = r.get("rooms")?.takeIf { it.isJsonArray }?.asJsonArray ?: return RoomListResult.Ok(emptyList())
+        val rooms = ArrayList<PartyRoomSummary>()
+        for (el in arr) {
+            if (rooms.size >= 50) break
+            val o = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            fun text(key: String, max: Int): String = try {
+                o.get(key)?.takeIf { it.isJsonPrimitive }?.asString?.take(max).orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            fun bool(key: String): Boolean = try {
+                o.get(key)?.takeIf { it.isJsonPrimitive }?.asBoolean == true
+            } catch (_: Exception) {
+                false
+            }
+            fun int(key: String): Int = try {
+                o.get(key)?.takeIf { it.isJsonPrimitive }?.asInt ?: 1
+            } catch (_: Exception) {
+                1
+            }
+            val code = text("code", 16).trim().uppercase(java.util.Locale.ROOT)
+            if (code.isEmpty()) continue
+            rooms += PartyRoomSummary(
+                code = code,
+                hostName = text("hostName", 64),
+                members = int("members").coerceAtLeast(1),
+                track = text("track", 128),
+                artists = text("artists", 256),
+                playing = bool("playing"),
+                memberControl = bool("memberControl"),
+            )
+        }
+        return RoomListResult.Ok(rooms)
+    }
+
     // ---------------------------------------------------------------- 收发
 
     private fun request(body: JsonObject, timeout: Long = TIMEOUT_MS): JsonObject? {

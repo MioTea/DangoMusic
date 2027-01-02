@@ -5,13 +5,16 @@ import me.sorihiko.dango.music.*
 
 /** Only public song metadata goes into rooms. Each member resolves URLs with their own login. */
 internal object PartyTrackCodec {
-    fun write(track: NeteaseTrack): JsonObject = JsonObject().apply {
+    fun write(track: NeteaseTrack): JsonObject {
+        require(track.source != MusicSource.LOCAL) { "Local music cannot be shared in Listen Together" }
+        return JsonObject().apply {
         addProperty("trackId", if (track.source == MusicSource.NETEASE) track.id else 0L)
         addProperty("source", track.source.key); addProperty("nativeId", track.nativeId)
         addProperty("mediaId", track.mediaId); addProperty("albumId", track.albumId)
         if (track.albumName.isNotEmpty()) addProperty("albumName", track.albumName)
         addProperty("name", track.name); addProperty("artists", track.artists.joinToString(" / "))
-        addProperty("cover", track.coverUrl); addProperty("duration", track.durationMs)
+            addProperty("cover", track.coverUrl); addProperty("duration", track.durationMs)
+        }
     }
     fun read(data: JsonObject): NeteaseTrack? {
         val key = data.text("source").ifEmpty { "netease" }
@@ -22,6 +25,7 @@ internal object PartyTrackCodec {
             MusicSource.NETEASE -> native.toLongOrNull()?.takeIf { it > 0 } ?: return null
             MusicSource.QQ -> if (validMid(native)) MusicSources.stableId(source,native) else return null
             MusicSource.KUGOU -> if (native.matches(Regex("[A-F0-9]{32}"))) MusicSources.stableId(source,native) else return null
+            MusicSource.LOCAL -> return null
         }
         val media = data.text("mediaId").ifEmpty { native }
         val album = data.text("albumId")

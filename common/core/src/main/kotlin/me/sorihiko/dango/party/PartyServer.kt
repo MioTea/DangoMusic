@@ -1,5 +1,6 @@
 package me.sorihiko.dango.party
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonNull
 import com.google.gson.JsonObject
@@ -22,6 +23,8 @@ internal object PartyServer {
     /** 一个房间最多多大（防止有人往里塞特别大的东西） */
     private const val MAX_ROOM_CHARS = 1_000_000
     private const val ABANDONED_MS = 600_000L
+    private const val MEMBER_STALE_MS = 90_000L
+    private const val MAX_ROOM_LIST = 50
 
     private val lock = Any()
     private var root = JsonObject()
@@ -37,6 +40,12 @@ internal object PartyServer {
     // ---------------------------------------------------------------- 树的读写
 
     private fun segments(path: String): List<String> = path.split('/').filter { it.isNotEmpty() }
+
+    private fun safeText(value: JsonElement?, max: Int): String = try {
+        value?.takeIf { it.isJsonPrimitive }?.asString?.take(max).orEmpty()
+    } catch (_: Exception) {
+        ""
+    }
 
     private fun read(path: List<String>): JsonElement? {
         var node: JsonElement = root
@@ -139,6 +148,40 @@ internal object PartyServer {
                     reply.addProperty("now", now)
                 }
                 "time" -> reply.addProperty("now", now)
+                // 安全只读房间摘要：不带 req / 成员列表 / 封面 URL，旧版服务端不认识时回 400，客户端优雅降级
+                "listRooms" -> {
+                    val out = JsonArray()
+                    val rooms = root.get("rooms") as? JsonObject
+                    val rows = rooms?.entrySet()?.toList()?.sortedBy { it.key }.orEmpty()
+                    for ((code, value) in rows) {
+                        if (out.size() >= MAX_ROOM_LIST) break
+                        if (code.isEmpty() || code.length > 16) continue
+                        val room = value as? JsonObject ?: continue
+                        val host = safeText(room.get("host"), 128)
+                        if (host.isEmpty()) continue
+                        val members = room.get("members") as? JsonObject
+                        val hostSeen = ((members?.get(host) as? JsonObject)?.get("lastSeen")
+                            ?.takeIf { it.isJsonPrimitive }?.asLong) ?: 0L
+                        if (now - hostSeen > ABANDONED_MS) continue
+                        var activeMembers = 0
+                        members?.entrySet()?.forEach { (_, v) ->
+                            val o = v as? JsonObject ?: return@forEach
+                            val seen = o.get("lastSeen")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
+                            if (now - seen <= MEMBER_STALE_MS) activeMembers++
+                        }
+                        val state = room.get("state") as? JsonObject
+                        out.add(JsonObject().apply {
+                            addProperty("code", code)
+                            addProperty("hostName", safeText(room.get("hostName"), 64))
+                            addProperty("members", activeMembers.coerceAtLeast(1))
+                            addProperty("track", safeText(state?.get("name"), 128))
+                            addProperty("artists", safeText(state?.get("artists"), 256))
+                            addProperty("playing", state?.get("playing")?.takeIf { it.isJsonPrimitive }?.asBoolean == true)
+                            addProperty("memberControl", room.get("memberControl")?.takeIf { it.isJsonPrimitive }?.asBoolean == true)
+                        })
+                    }
+                    reply.add("rooms", out)
+                }
                 "get" -> {
                     val v = read(path)
                     reply.add("value", v ?: JsonNull.INSTANCE)

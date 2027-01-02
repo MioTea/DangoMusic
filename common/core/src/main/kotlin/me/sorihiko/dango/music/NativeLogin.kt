@@ -24,7 +24,7 @@ object NativeLogin {
     @Volatile private var appChannel: QqAppChannel? = null
 
     fun start(provider: MusicSource) {
-        require(provider != MusicSource.NETEASE)
+        require(provider == MusicSource.QQ || provider == MusicSource.KUGOU) { "This source does not support login." }
         val current = synchronized(lock) {
             appChannel?.close(); appChannel = null
             ++session

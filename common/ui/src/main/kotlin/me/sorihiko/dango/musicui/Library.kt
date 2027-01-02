@@ -258,6 +258,27 @@ internal object Library {
             }
         }
     }
+    /** 本地扫描完成 / 目录变化：只刷新当前本地音源的歌单、搜索和已打开列表，保留界面位置。 */
+    @Synchronized fun refreshLocal() {
+        if (MusicSources.selected != MusicSource.LOCAL) return
+        generation++
+        source = MusicSource.LOCAL
+        searchSerial++
+        playlists = emptyList(); playlistsLoading = false
+        tracksCache.clear(); tracksLoading.clear(); tracksFailed.clear(); trackProgress.clear()
+        recommend = null; recommendLoading = false
+        charts = emptyList(); chartsLoading = false
+        albums = null; albumsLoading = false; albumsFailed = false
+        searchResults = null; searching = false; searchError = ""; status = ""
+        reloadPlaylists()
+        loadRecommend()
+        val opened = ScreenState.opened
+        if (ScreenState.page == Page.PLAYLIST && opened?.id == me.sorihiko.dango.music.LocalMusic.PLAYLIST_ID) {
+            loadTracks(opened.id, refresh = true)
+        }
+        if (ScreenState.page == Page.SEARCH && ScreenState.lastQuery.isNotEmpty()) search(ScreenState.lastQuery)
+    }
+
     @Synchronized fun refreshAll() {
         // 换了账号（登录 / 退出 / 换音源）："歌单"标签上次看的歌单作废；正开着的话等新的歌单读到再打开第一个
         ScreenState.lastLibrary = null

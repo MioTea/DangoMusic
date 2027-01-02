@@ -40,6 +40,7 @@ internal class LoginDialog(private val screen: MusicScreen) {
     private val dual: Boolean get() = provider == MusicSource.KUGOU
 
     fun open() {
+        if (MusicSources.selected == MusicSource.LOCAL) return
         showing = true
         provider = MusicSources.selected
         if (native) NativeLogin.start(provider) else NeteaseLogin.start()

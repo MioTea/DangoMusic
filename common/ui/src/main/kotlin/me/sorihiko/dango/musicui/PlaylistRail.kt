@@ -11,6 +11,7 @@ import me.sorihiko.dango.music.MusicSources
 import me.sorihiko.dango.music.NativeAccounts
 import me.sorihiko.dango.music.NeteaseApi
 import me.sorihiko.dango.music.NeteasePlaylist
+import me.sorihiko.dango.music.LocalMusic
 import me.sorihiko.dango.platform.Keys
 import me.sorihiko.dango.ui.LayoutBounds
 import me.sorihiko.dango.ui.ShapeStyle
@@ -128,9 +129,10 @@ internal class PlaylistRail(private val screen: MusicScreen) {
         }
 
         val source = MusicSources.selected
+        val local = source == MusicSource.LOCAL
         val cloudId = CloudDrives.id(source)
         val all = Library.playlists.filterNot { it.id == cloudId }
-        val liked = all.firstOrNull { it.owned }   // 第一个自己的歌单就是"我喜欢的音乐"
+        val liked = all.firstOrNull { it.owned && it.id != LocalMusic.PLAYLIST_ID }   // 第一个自己的歌单就是"我喜欢的音乐"
         val key = norm(filterText)
         fun match(p: NeteasePlaylist) = key.isEmpty() || norm(p.name).contains(key)
         if (tab == 2) Library.loadAlbums()
@@ -142,17 +144,24 @@ internal class PlaylistRail(private val screen: MusicScreen) {
 
         area = LayoutBounds(rail.x + 4f, filterRect.bottom + 8f, rail.width - 8f, rail.bottom - 6f - (filterRect.bottom + 8f))
         val rowH = 34f
+        val manageRow = local && tab == 0
         val cloud = if (tab == 0 && key.isEmpty()) CloudDrives.entry(source) else null
         if (list.isEmpty()) {
-            // 提示写在云盘那一行的下面，不和它叠在一起
-            val my = area.y + (if (cloud != null) rowH else 0f)
-            val loggedIn = if (source == MusicSource.NETEASE) NeteaseApi.loggedIn else NativeAccounts.get(source) != null
-            val loading = if (tab == 2) Library.albumsLoading else Library.playlistsLoading
+            // 提示写在目录管理 / 云盘那一行的下面，不和它们叠在一起
+            val my = area.y + (if (manageRow) rowH else 0f) + (if (cloud != null) rowH else 0f)
+            val loggedIn = when (source) {
+                MusicSource.LOCAL -> true
+                MusicSource.NETEASE -> NeteaseApi.loggedIn
+                else -> NativeAccounts.get(source) != null
+            }
+            val loading = if (tab == 2) Library.albumsLoading else Library.playlistsLoading || (local && LocalMusic.scanning)
             val msg = when {
                 tab == 2 && !MusicSources.api(source).hasSavedAlbums -> I18n.text("Saved albums aren't available for this source")
-                loading -> I18n.text("Loading...")
+                local && LocalMusic.folders.isEmpty() -> I18n.text("No local music folders yet")
+                loading -> I18n.text(if (local) "Scanning local music..." else "Loading...")
                 !loggedIn -> I18n.text("Log in to see your playlists")
                 tab == 2 && Library.albumsFailed -> I18n.text("Could not read your saved albums. Please retry.")
+                local && key.isNotEmpty() -> I18n.text("No matching local songs")
                 key.isNotEmpty() -> I18n.text(if (tab == 2) "No albums" else "No playlists")
                 tab == 2 -> I18n.text("No saved albums")
                 all.isEmpty() -> I18n.text("No playlists")
@@ -163,10 +172,12 @@ internal class PlaylistRail(private val screen: MusicScreen) {
             if (loading) ui.progressBar(LayoutBounds(x + 4f, my + 24f, iw - 8f, 3f), null)
         }
 
-        val total = (if (cloud != null) rowH else 0f) + list.size * rowH
+        val total = (if (manageRow) rowH else 0f) + (if (cloud != null) rowH else 0f) + list.size * rowH
         val maxScroll = max(0f, total + 6f - area.height)
         revealId?.let { id ->
-            val idx = if (cloud?.id == id) 0 else list.indexOfFirst { it.id == id }.let { if (it >= 0 && cloud != null) it + 1 else it }
+            val offset = (if (manageRow) 1 else 0) + (if (cloud != null) 1 else 0)
+            val idx = if (cloud?.id == id) (if (manageRow) 1 else 0)
+                else list.indexOfFirst { it.id == id }.let { if (it >= 0) it + offset else it }
             if (idx >= 0) {
                 target = idx * rowH - (area.height - rowH) / 2f
                 pos = target.coerceIn(0f, maxScroll)
@@ -199,10 +210,21 @@ internal class PlaylistRail(private val screen: MusicScreen) {
             y += rowH
         }
 
+        if (manageRow) {
+            val b = LayoutBounds(area.x, y, area.width, rowH - 2f)
+            if (b.bottom > area.y && b.y < area.bottom) {
+                if (ui.hover(b)) ui.card(b, Theme.CARD_HOVER, 10f)
+                ui.icon("♫", b.x + 19f, b.y + 16f, 13f, if (LocalMusic.folders.isEmpty()) RED else Theme.TEXT_SECONDARY)
+                ui.text(ui.trim(I18n.text("Manage local folders"), b.width - 44f, 11f, Theme.FONT_MEDIUM), b.x + 40f, b.y + 10f, 11f,
+                    if (LocalMusic.folders.isEmpty()) RED else Theme.TEXT_PRIMARY, Theme.FONT_MEDIUM)
+                ui.hits += b.intersect(area) to { screen.openLocalMusic() }
+            }
+            y += rowH
+        }
         if (cloud != null) row(cloud, false, "☁")
         for (p in list) {
             if (y > area.bottom) break
-            row(p, tab == 0 && p === liked, if (tab == 2) "◎" else "≡")
+            row(p, tab == 0 && p === liked && p.id != LocalMusic.PLAYLIST_ID, if (tab == 2) "◎" else if (local) "♫" else "≡")
         }
         ui.endClip()
 

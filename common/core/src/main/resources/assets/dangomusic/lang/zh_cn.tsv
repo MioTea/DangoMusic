@@ -524,3 +524,50 @@ Could not read your saved albums. Please retry.	没能读到收藏的专辑，�
 Filter albums...	筛选专辑…
 QQ Music daily picks are unavailable. Please retry.	暂时读不到 QQ 音乐的每日推荐，请重试。
 Kugou playlist is unavailable. Please retry.	读不到这个酷狗歌单，请重试。
+Local music folders	本地音乐文件夹
+Supported formats: MP3, FLAC, Ogg Vorbis. Put a same-name .lrc file beside an audio file for lyrics.	支持 MP3、FLAC、Ogg Vorbis；歌词自动读取音频旁边的同名 .lrc 文件。
+Folder path (e.g. ~/Music or D:\Music)	文件夹路径（例如 ~/Music 或 D:\Music）
+Add	添加
+Scan now	立即扫描
+Scanning...	正在扫描…
+%d local songs	已扫描 %d 首本地歌曲
+No local music folders yet. Add a folder path below.	还没有本地音乐文件夹，在下面填写路径并添加。
+Same-name .lrc lyrics are loaded automatically. Local music stays private and cannot be shared in Listen Together.	同名 .lrc 歌词会自动加载；本地音乐只在本机播放，不会分享到一起听歌。
+Folder added	已添加文件夹
+Folder already added	这个文件夹已经添加过了
+Enter a folder path first	请先填写文件夹路径
+Folder does not exist	文件夹不存在
+This path is not a folder	这个路径不是文件夹
+Unable to add this folder	无法添加这个文件夹
+Local music	本地音乐
+Local files	本地文件
+Local file is missing or unreadable.	本地文件不存在或无法读取。
+No audio data was returned.	没有返回音频数据。
+Local music can't be shared in Listen Together. Leave the room to play it.	本地音乐不能分享到一起听歌，退出房间后可播放
+Play local music	播放本地音乐
+Manage local folders	管理本地音乐目录
+No local music folders yet	还没有本地音乐目录
+No local music found	没有找到本地音乐
+Scanning local music...	正在扫描本地音乐…
+Set up folders	设置目录
+No matching local songs	没有匹配的本地歌曲
+ROOMS ON THIS SERVER	当前服务器房间
+Refresh	刷新
+Loading rooms...	正在读取房间…
+Server room list unavailable; enter a room code below.	当前服务器不支持房间列表，请在下方输入房间码。
+No open rooms on this server yet	当前服务器还没有开放的房间
+ members	人
+Members can control	成员可控制
+Host only	仅房主控制
+Idle	空闲
+Unable to play: 	无法播放：
+%d members cannot play "%s"	%d 名成员无法播放「%s」
+%s cannot play "%s"	%s 无法播放「%s」
+this song	这首歌
+Show sync diagnostics	显示同步诊断
+Show a small sync diagnostics badge inside Listen Together rooms	在一起听歌房间内显示同步状态小角标
+Media keys	多媒体按键
+Use keyboard media keys (play / pause, previous, next)	使用键盘多媒体按键（播放/暂停、上一首、下一首）
+Current actual: %1$s (%2$s, fallback)	当前实际 %1$s（%2$s，已回退）
+Actual	实际
+Room sync	房间同步

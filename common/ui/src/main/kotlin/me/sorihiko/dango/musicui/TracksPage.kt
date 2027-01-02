@@ -11,6 +11,7 @@ import me.sorihiko.dango.music.MusicSource
 import me.sorihiko.dango.music.MusicSources
 import me.sorihiko.dango.music.NeteaseApi
 import me.sorihiko.dango.music.NeteaseTrack
+import me.sorihiko.dango.music.LocalMusic
 import me.sorihiko.dango.platform.Keys
 import me.sorihiko.dango.ui.LayoutBounds
 import me.sorihiko.dango.ui.ShapeStyle
@@ -216,6 +217,14 @@ internal class TracksPage(private val screen: MusicScreen) {
             ui.text(I18n.text("No cloud songs to display"), area.x + 12f, area.y + 20f, 12f, Theme.TEXT_TERTIARY)
             return
         }
+        if (list.isEmpty() && ScreenState.page == Page.PLAYLIST &&
+            ScreenState.opened?.id == LocalMusic.PLAYLIST_ID &&
+            !partiallyLoaded() && Library.status.isEmpty()) {
+            val msg = if (LocalMusic.folders.isEmpty()) I18n.text("No local music folders yet")
+                else if (LocalMusic.scanning) I18n.text("Scanning local music...") else I18n.text("No local music found")
+            ui.text(msg, area.x + 12f, area.y + 20f, 12f, Theme.TEXT_TERTIARY)
+            return
+        }
         drawViews(area, tracks, list)
     }
 
@@ -338,6 +347,15 @@ internal class TracksPage(private val screen: MusicScreen) {
             ui.text(label, pb.x + 30f, pb.y + 9f, 12f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
             ui.hits += pb to { MusicPlayer.playQueue(tracks, if (MusicPlayer.shuffle && radio() == null) (tracks.indices).random() else 0, radio()) }
             if (headerH < 100f) headerH = 92f
+        }
+
+        // 本地音乐歌单：直接管理扫描目录
+        if (state.page == Page.PLAYLIST && p?.id == LocalMusic.PLAYLIST_ID) {
+            val label = I18n.text("Manage local folders")
+            val bw = ui.width(label, 11f, Theme.FONT_SEMIBOLD) + 28f
+            val rowY = y + (if (headerH > 100f) 64f else 52f) - 6f
+            val afterPlay = if (!tracks.isNullOrEmpty()) x + ui.width(I18n.text("Play all"), 12f, Theme.FONT_SEMIBOLD) + 44f + 10f else x
+            ui.pill(LayoutBounds(afterPlay, rowY, bw, 30f), Color(1f, 1f, 1f, 0.12f), label) { screen.openLocalMusic() }
         }
 
         // 右上角：列表 / 封面墙

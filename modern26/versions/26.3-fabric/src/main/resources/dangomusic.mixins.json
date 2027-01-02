@@ -8,7 +8,8 @@
     "GameRendererMixin",
     "LivingEntityRendererMixin",
     "HudMixin",
-    "ScreenMixin"
+    "ScreenMixin",
+    "KeyboardHandlerMixin"
   ],
   "injectors": {
     "defaultRequire": 1

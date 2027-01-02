@@ -26,6 +26,12 @@ object MusicPlayer {
     /** 正在放的这首实际拿到的音质（"FLAC"、"320K"…；还没加载好是 ""） */
     @Volatile var playingQuality: String = ""
         private set
+    /** 实际档位（由文件头 / 码率探测）；加载中是 null */
+    @Volatile var playingLevel: AudioQuality? = null
+        private set
+    /** 实际档位低于本次请求档位（服务端降档 / 本地文件码率不足） */
+    @Volatile var qualityFallback: Boolean = false
+        private set
 
     @Volatile var queue: List<NeteaseTrack> = emptyList()
         private set
@@ -73,6 +79,12 @@ object MusicPlayer {
     @Volatile private var hostStartArmed = false
     /** 正在等 startAt 的解码代数（-1 = 没有在等），避免旧解码线程退出时清掉新一次的等待标记 */
     @Volatile private var partyStartWaitingGen = -1
+    /** 真正在等 startAt 出声（不是仅仅设置了等待代数） */
+    @Volatile internal var partyStartWaiting: Boolean = false
+    /** PCM 微调速诊断（只在解码线程写、诊断读取） */
+    @Volatile internal var driftBypassed: Boolean = true
+    @Volatile internal var driftRatio: Double = 1.0
+    @Volatile internal var lastTrackDriftMs: Double? = null
 
     internal fun pendingHostStart(trackKey: String): PendingHostStart? =
         hostStartInfo?.takeIf { it.trackKey == trackKey }
@@ -276,6 +288,12 @@ object MusicPlayer {
         message = "加载中…"
         PlaybackQuality.override = null
         playingQuality = ""
+        playingLevel = null
+        qualityFallback = false
+        partyStartWaiting = false
+        driftBypassed = true
+        driftRatio = 1.0
+        lastTrackDriftMs = null
         loader.execute { load(gen, track, hostSchedulable = true) }
         notifyParty()
         if (radio != null && idx >= q.size - 2) extendRadio(null)
@@ -315,13 +333,14 @@ object MusicPlayer {
     @Volatile var followMode = false
 
     private fun canPlay(track: NeteaseTrack): Boolean {
-        if (party.role != me.sorihiko.dango.party.ListenParty.Role.NONE && CloudDrives.privateTrack(track)) {
-            message = "Private Kugou cloud tracks cannot be shared in Listen Together. Leave the room to play them."
+        val inRoom = party.role != me.sorihiko.dango.party.ListenParty.Role.NONE
+        val supported = !inRoom || party.supportsSource(track.source)
+        val block = PlaybackPolicy.blockMessage(track.source, CloudDrives.privateTrack(track), inRoom, supported)
+        if (block != null) {
+            message = block
             return false
         }
-        if (me.sorihiko.dango.party.ListenParty.role == me.sorihiko.dango.party.ListenParty.Role.NONE || me.sorihiko.dango.party.ListenParty.supportsSource(track.source)) return true
-        message = "This source is unavailable in this room. Create a new room with the updated mod."
-        return false
+        return true
     }
 
     /**
@@ -342,6 +361,12 @@ object MusicPlayer {
         message = "加载中…"
         PlaybackQuality.override = null
         playingQuality = ""
+        playingLevel = null
+        qualityFallback = false
+        partyStartWaiting = false
+        driftBypassed = true
+        driftRatio = 1.0
+        lastTrackDriftMs = null
         loader.execute { load(gen, track, startAt, paused) }
     }
 
@@ -352,13 +377,24 @@ object MusicPlayer {
         PlaybackQuality.override = quality
         val position = positionMs
         val paused = state == State.PAUSED
+        restartLoad(track, { position }, paused = paused, hostSchedulable = false)
+    }
+
+    /** 丢掉旧缓冲重新加载；用于换音质、恢复播放前发现低档旧缓冲、以及单曲循环升级。 */
+    @Synchronized private fun restartLoad(track: NeteaseTrack, startAt: (() -> Long)?, paused: Boolean, hostSchedulable: Boolean) {
         val gen = ++generation
         stopLine()
         audio = null
         state = State.LOADING
         message = "加载中…"
         playingQuality = ""
-        loader.execute { load(gen, track, { position }, paused) }
+        playingLevel = null
+        qualityFallback = false
+        partyStartWaiting = false
+        driftBypassed = true
+        driftRatio = 1.0
+        lastTrackDriftMs = null
+        loader.execute { load(gen, track, startAt, paused, hostSchedulable) }
     }
 
     /** 一起听：房主放成员点的歌，插在当前这首后面，放完接着原来的队列 */
@@ -439,6 +475,18 @@ object MusicPlayer {
                 notifyParty()
             }
             State.PAUSED -> {
+                val track = current
+                val wanted = PlaybackQuality.wanted
+                val actual = playingLevel
+                if (track != null && track.source != MusicSource.LOCAL && audio != null && actual != null &&
+                    !PlaybackQuality.satisfies(actual, wanted) &&
+                    PlaybackQuality.retryBudget.canRetry(track.key, wanted)) {
+                    // 暂停期间默认档位被调高（或此前拿到过低档缓冲）：恢复前只重取一次，不无限重试
+                    val pos = pausedAtMs
+                    val hostSchedule = party.role == me.sorihiko.dango.party.ListenParty.Role.HOST && party.hostStartLeadMs() > 0L
+                    restartLoad(track, { pos }, paused = false, hostSchedulable = hostSchedule)
+                    return
+                }
                 val l = line
                 if (l != null) {
                     if (party.role == me.sorihiko.dango.party.ListenParty.Role.HOST && party.hostStartLeadMs() > 0L) {
@@ -483,55 +531,120 @@ object MusicPlayer {
         hostStartInfo = null
         hostStartArmed = false
         partyStartWaitingGen = -1
+        partyStartWaiting = false
         audio = null
         current = null
         state = State.STOPPED
         message = ""
+        playingLevel = null
+        qualityFallback = false
+        driftBypassed = true
+        driftRatio = 1.0
+        lastTrackDriftMs = null
     }
 
     // ---------------------------------------------------------------- 加载 / 解码
 
+    /** 自动重试前等待一小会儿，并检查用户是否已经切歌。 */
+    private fun pauseForRetry(gen: Int): Boolean {
+        repeat(3) {
+            if (gen != generation) return false
+            try {
+                Thread.sleep(100)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        return gen == generation
+    }
+
     private fun load(gen: Int, track: NeteaseTrack, startAt: (() -> Long)? = null, paused: Boolean = false, hostSchedulable: Boolean = false) {
         try {
-            val kugou = if (track.source == MusicSource.KUGOU) KugouMusicSource.loadAudio(track) { gen == generation } else null
-            val url = if (track.source == MusicSource.KUGOU) kugou?.info else MusicSources.api(track.source).songUrl(track)
-            if (gen != generation) return
-            if (url == null) return fail(gen, if (track.source == MusicSource.NETEASE) "拿不到播放地址"
-                else if (NativeAccounts.get(track.source) != null) "No playable MP3. Your login may have expired, or this song is restricted by membership or region."
-                else "No guest MP3 available. Login, payment or regional restrictions may apply.")
-            val bytes = kugou?.bytes ?: if (track.source == MusicSource.NETEASE) NeteaseApi.request(url.url)
-                else SourceHttp.bytes(url.url, if (track.source == MusicSource.QQ) "https://y.qq.com/" else "https://m.kugou.com/")
-            if (gen != generation) return
-            if (bytes == null || bytes.isEmpty() || (!track.cloud && bytes.size < 10_000)) {
-                return fail(gen, if (track.source != MusicSource.NETEASE) "Unable to download this guest MP3. Try another song."
-                    else if (NeteaseApi.loggedIn) "这首歌没有播放权限" else "需要登录才能播放（VIP 歌曲）")
+            val wanted = PlaybackQuality.wanted
+            val local = track.source == MusicSource.LOCAL
+            var autoRetried = false
+            while (true) {
+                if (gen != generation) return
+                var url: NeteaseApi.SongUrl? = null
+                val bytes: ByteArray?
+                if (local) {
+                    bytes = LocalMusic.readBytes(track)
+                    if (gen != generation) return
+                    if (bytes == null || bytes.isEmpty()) {
+                        return fail(gen, "Local file is missing or unreadable.")
+                    }
+                } else {
+                    val kugou = if (track.source == MusicSource.KUGOU) KugouMusicSource.loadAudio(track) { gen == generation } else null
+                    url = if (track.source == MusicSource.KUGOU) kugou?.info else MusicSources.api(track.source).songUrl(track)
+                    if (gen != generation) return
+                    if (url == null) return fail(gen, if (track.source == MusicSource.NETEASE) "拿不到播放地址"
+                        else if (NativeAccounts.get(track.source) != null) "No playable MP3. Your login may have expired, or this song is restricted by membership or region."
+                        else "No guest MP3 available. Login, payment or regional restrictions may apply.")
+                    val fetched = kugou?.bytes ?: if (track.source == MusicSource.NETEASE) NeteaseApi.request(url.url)
+                        else SourceHttp.bytes(url.url, if (track.source == MusicSource.QQ) "https://y.qq.com/" else "https://m.kugou.com/")
+                    if (gen != generation) return
+                    if (fetched == null || fetched.isEmpty() || (!track.cloud && fetched.size < 10_000)) {
+                        return fail(gen, if (track.source != MusicSource.NETEASE) "Unable to download this guest MP3. Try another song."
+                            else if (NeteaseApi.loggedIn) "这首歌没有播放权限" else "需要登录才能播放（VIP 歌曲）")
+                    }
+                    bytes = fetched
+                }
+                if (gen != generation) return
+                val data = bytes ?: run {
+                    fail(gen, "No audio data was returned.")
+                    return
+                }
+                // Cloud / local durations are used for seeking and quality bitrate estimation.
+                val measuredDuration = if (track.cloud || local) AudioAnalysis.duration(data) { gen == generation } else 0L
+                if (gen != generation) return
+                if (measuredDuration > 0) track.durationMs = measuredDuration
+                val inspection = PlaybackQuality.inspect(data, track.durationMs)
+                // 请求高音质但实际拿到旧低档缓冲 / 服务端降档：每首歌每目标档位最多自动重取一次
+                if (QualityPolicy.shouldRetry(local, wanted, inspection.level, autoRetried,
+                        PlaybackQuality.retryBudget, track.key)) {
+                    autoRetried = true
+                    audio = null
+                    DangoLogger.info(
+                        "Audio quality mismatch: source={} requested={} actual={} format={} kbps={} · retrying once",
+                        track.source.key, wanted.name, inspection.label, inspection.format, inspection.bitrateKbps,
+                    )
+                    if (!pauseForRetry(gen)) return
+                    continue
+                }
+                val measuredGain = if (normalize) AudioAnalysis.gain(data) { gen == generation } else null
+                if (gen != generation) return
+                audio = data
+                playingLevel = inspection.level
+                playingQuality = inspection.label
+                qualityFallback = !PlaybackQuality.satisfies(inspection.level, wanted)
+                message = when {
+                    url?.trialOnly == true -> "Preview only: membership is needed for the full song"
+                    url?.replaced == true -> "The original was unavailable, playing another version"
+                    else -> ""
+                }
+                trackGain = if (normalize) measuredGain ?: (url?.let(::loudnessGain) ?: 1f) else 1f
+                DangoLogger.info(
+                    "Audio analysis: source={} cloud={} durationMs={} localGain={} appliedGain={} requested={} actual={} format={} kbps={} fallback={}",
+                    track.source.key, track.cloud, measuredDuration, measuredGain != null, trackGain,
+                    wanted.name, inspection.label, inspection.format, inspection.bitrateKbps, qualityFallback,
+                )
+                val start = (startAt?.invoke() ?: 0L).coerceIn(0L, max(0L, track.durationMs - 1000))
+                if (paused) {
+                    pausedAtMs = start
+                    state = State.PAUSED
+                }
+                startDecode(gen, data, start, hostSchedulable)
+                return
             }
-            // Cloud list duration units are not reliable. Use compressed audio timing before enabling seeking.
-            val measuredDuration = if (track.cloud) AudioAnalysis.duration(bytes) { gen == generation } else 0L
-            val measuredGain = if (normalize) AudioAnalysis.gain(bytes) { gen == generation } else null
-            if (gen != generation) return
-            if (measuredDuration > 0) track.durationMs = measuredDuration
-            audio = bytes
-            playingQuality = PlaybackQuality.describe(bytes, track.durationMs)
-            message = when {
-                url.trialOnly -> "Preview only: membership is needed for the full song"
-                url.replaced -> "The original was unavailable, playing another version"
-                else -> ""
-            }
-            trackGain = if (normalize) measuredGain ?: loudnessGain(url) else 1f
-            DangoLogger.info("Audio analysis: source={} cloud={} durationMs={} localGain={} appliedGain={}",
-                track.source.key, track.cloud, measuredDuration, measuredGain != null, trackGain)
-            val start = (startAt?.invoke() ?: 0L).coerceIn(0L, max(0L, track.durationMs - 1000))
-            if (paused) {
-                pausedAtMs = start
-                state = State.PAUSED
-            }
-            startDecode(gen, bytes, start, hostSchedulable)
         } catch (e: Throwable) {
             // 包括 NoClassDefFoundError 之类的 Error：不接住的话线程会悄悄退出，界面一直停在"加载中"
             if (track.source == MusicSource.NETEASE) {
                 DangoLogger.warn("Music load failed: {}", e.javaClass.simpleName)
                 fail(gen, if (e is SourceAccessException) e.message.orEmpty() else "加载失败：" + describe(e))
+            } else if (track.source == MusicSource.LOCAL) {
+                DangoLogger.warn("Local music load failed: {}", e.javaClass.simpleName)
+                fail(gen, if (e is SourceAccessException) e.message.orEmpty() else "播放失败：" + describe(e))
             } else {
                 DangoLogger.warn("Source {} load failed: {}", track.source.key, e.javaClass.simpleName)
                 fail(gen, if (e is SourceAccessException) e.message.orEmpty() else "Playback request failed. Check your connection or log in again.")
@@ -687,6 +800,10 @@ object MusicPlayer {
         hostStartArmed = hostSchedulable && party.role == me.sorihiko.dango.party.ListenParty.Role.HOST &&
             party.hostStartLeadMs() > 0L
         partyStartWaitingGen = -1
+        partyStartWaiting = false
+        driftBypassed = true
+        driftRatio = 1.0
+        lastTrackDriftMs = null
         Thread({ decodeLoop(gen, bytes, startMs, hostSchedulable) }, "Dango-MusicDecode").apply {
             isDaemon = true
             start()
@@ -711,6 +828,7 @@ object MusicPlayer {
                     else -> {
                         val remain = gate - party.serverNowMs()
                         if (remain <= 0L) return StartGate.START
+                        partyStartWaiting = true
                         if (remain > 12L) {
                             Thread.sleep(minOf(remain - 5L, 20L))
                         } else if (remain > 5L) {
@@ -723,6 +841,7 @@ object MusicPlayer {
             }
         } finally {
             if (partyStartWaitingGen == gen) partyStartWaitingGen = -1
+            if (gen == generation) partyStartWaiting = false
         }
         return StartGate.CANCEL
     }
@@ -736,6 +855,7 @@ object MusicPlayer {
                 if (party.role != me.sorihiko.dango.party.ListenParty.Role.HOST) return StartGate.START
                 val remain = startAt - party.serverNowMs()
                 if (remain <= 0L) return StartGate.START
+                partyStartWaiting = true
                 if (remain > 12L) {
                     Thread.sleep(minOf(remain - 5L, 20L))
                 } else if (remain > 5L) {
@@ -748,6 +868,7 @@ object MusicPlayer {
             }
         } finally {
             if (partyStartWaitingGen == gen) partyStartWaitingGen = -1
+            if (gen == generation) partyStartWaiting = false
         }
         return StartGate.CANCEL
     }
@@ -931,6 +1052,9 @@ object MusicPlayer {
                 if (driftCorrector != null) {
                     if (party.role != me.sorihiko.dango.party.ListenParty.Role.MEMBER) {
                         driftCorrector.reset()
+                        driftBypassed = true
+                        driftRatio = 1.0
+                        lastTrackDriftMs = null
                     } else if (state == State.PLAYING) {
                         val expected = party.expectedPlaybackPosition(trackKey.orEmpty())
                         if (expected != null) {
@@ -940,14 +1064,23 @@ object MusicPlayer {
                             val drift = (positionMs - expected).toDouble()
                             val corrected = driftCorrector.process(outPcm, outLen, drift)
                             if (driftCorrector.hardSyncRequested) party.requestHardSync()
+                            lastTrackDriftMs = drift
+                            driftBypassed = driftCorrector.bypassed
+                            driftRatio = driftCorrector.lastRatio
                             finalPcm = corrected
                             finalLen = driftCorrector.lastLength
                             driftStep = driftCorrector.lastStep
                         } else {
                             driftCorrector.reset()
+                            driftBypassed = true
+                            driftRatio = 1.0
+                            lastTrackDriftMs = null
                         }
                     } else {
                         driftCorrector.reset()
+                        driftBypassed = true
+                        driftRatio = 1.0
+                        lastTrackDriftMs = null
                     }
                 }
                 if (finalLen == 0) continue
@@ -1008,6 +1141,7 @@ object MusicPlayer {
                 hostStartArmed = false
                 hostStartInfo = null
                 partyStartWaitingGen = -1
+                partyStartWaiting = false
             }
             try { source?.close() } catch (_: Exception) {}
             if (line === out) line = null
@@ -1023,8 +1157,19 @@ object MusicPlayer {
                 pausedAtMs = durationMs
                 state = State.PAUSED
             } else if (repeatOne) {
-                // 复用已下载的音频，从头解码，不重新请求播放地址或下载。
-                seek(0L)
+                val track = current
+                val wanted = PlaybackQuality.wanted
+                val actual = playingLevel
+                if (track != null && track.source != MusicSource.LOCAL && audio != null && actual != null &&
+                    !PlaybackQuality.satisfies(actual, wanted) &&
+                    PlaybackQuality.retryBudget.canRetry(track.key, wanted)) {
+                    // 单曲循环前发现当前缓冲低于目标档位：按每首歌每档位一次预算重取，否则复用原缓冲
+                    val hostSchedule = party.role == me.sorihiko.dango.party.ListenParty.Role.HOST && party.hostStartLeadMs() > 0L
+                    restartLoad(track, { 0L }, paused = false, hostSchedulable = hostSchedule)
+                } else {
+                    // 复用已下载的音频，从头解码，不重新请求播放地址或下载。
+                    seek(0L)
+                }
             } else {
                 next()
             }

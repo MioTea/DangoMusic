@@ -31,11 +31,14 @@ internal class QualityPanel(private val ui: Ui) {
     val available: Boolean get() = MusicPlayer.current != null && MusicPlayer.active && !MusicPlayer.external
 
     /** 标签上写的：加载好了按实际拿到的显示（要的档拿不到会降），还在加载就显示要的那档 */
-    private fun shownLevel(): AudioQuality = when (MusicPlayer.playingQuality) {
-        "FLAC" -> AudioQuality.LOSSLESS
-        "320K", "192K" -> AudioQuality.HIGH
-        "" -> PlaybackQuality.wanted
-        else -> AudioQuality.STANDARD
+    private fun shownLevel(): AudioQuality {
+        MusicPlayer.playingLevel?.let { return it }
+        return when (MusicPlayer.playingQuality) {
+            "FLAC" -> AudioQuality.LOSSLESS
+            "320K", "192K" -> AudioQuality.HIGH
+            "" -> PlaybackQuality.wanted
+            else -> AudioQuality.STANDARD
+        }
     }
 
     /** 标签宽度（播放栏排版要先知道） */
@@ -69,16 +72,24 @@ internal class QualityPanel(private val ui: Ui) {
         val ctx = ui.ctx
         val rowH = 52f
         val levels = AudioQuality.values().reversed()   // 和网易云一样，高的在上面
+        val actualLevel = MusicPlayer.playingLevel
+        val fallback = MusicPlayer.qualityFallback && actualLevel != null
         val w = 300f
-        val h = 48f + levels.size * rowH + 10f
+        val h = 48f + (if (fallback) 22f else 0f) + levels.size * rowH + 10f
         val right = (buttonRect.x + buttonRect.width / 2f + w / 2f).coerceIn(bar.x + 6f + w, bar.right - 6f)
         val p = LayoutBounds(right - w, bar.y - 10f - h + (1f - a) * 10f, w, h)
         panelRect = p
         ctx.pushOpacity(a)
         Theme.drawPanel(ctx, p, 20f)
         ui.text(I18n.text("Current song quality"), p.x + 18f, p.y + 18f, 13f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
+        if (fallback) {
+            val note = I18n.format("Current actual: %1\$s (%2\$s, fallback)",
+                I18n.text(actualLevel!!.label), MusicPlayer.playingQuality)
+            ui.text(ui.trim(note, w - 36f, 10f, Theme.FONT_SEMIBOLD), p.x + 18f, p.y + 38f, 10f,
+                Color(1f, 0.72f, 0.30f, 1f), Theme.FONT_SEMIBOLD)
+        }
         val selected = PlaybackQuality.wanted
-        var y = p.y + 48f
+        var y = p.y + (if (fallback) 68f else 48f)
         for (q in levels) {
             val r = LayoutBounds(p.x + 8f, y, w - 16f, rowH - 4f)
             if (ui.hover(r)) ui.card(r, Theme.CARD_HOVER, 10f)
@@ -97,11 +108,17 @@ internal class QualityPanel(private val ui: Ui) {
                 AudioQuality.STANDARD -> "Up to 128 kbps"
             })
             ui.text(ui.trim(sub, r.right - tx - 34f, 9.5f, Theme.FONT_SEMIBOLD), tx, r.y + 28f, 9.5f, Theme.TEXT_TERTIARY, Theme.FONT_SEMIBOLD)
-            // 选中的：右边红底白勾
-            if (q == selected) {
+            // 达标时选中的档位才有金勾；回退时绝不把请求档位谎报成已选，只在当前实际档位标“实际”
+            if (q == selected && !fallback) {
                 val ck = LayoutBounds(r.right - 30f, r.y + r.height / 2f - 10f, 20f, 20f)
                 ctx.drawShape(ck, ShapeStyle(RED, 10f))
                 ui.icon("✓", ck.x + 10f, ck.y + 10f, 11f, Theme.TEXT_PRIMARY)
+            } else if (fallback && q == actualLevel) {
+                val tag = I18n.text("Actual")
+                val tw = ui.width(tag, 9f, Theme.FONT_SEMIBOLD) + 16f
+                val badge = LayoutBounds(r.right - tw - 8f, r.y + r.height / 2f - 10f, tw, 20f)
+                ctx.drawShape(badge, ShapeStyle(Color(1f, 0.72f, 0.30f, 0.22f), 10f))
+                ui.text(tag, badge.x + 8f, badge.y + 5.5f, 9f, Color(1f, 0.72f, 0.30f, 1f), Theme.FONT_SEMIBOLD)
             }
             ui.hits += r to {
                 open = false

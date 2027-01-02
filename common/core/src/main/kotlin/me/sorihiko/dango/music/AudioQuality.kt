@@ -36,19 +36,25 @@ object PlaybackQuality {
     @Volatile var override: AudioQuality? = null
     val wanted: AudioQuality get() = override ?: default
 
+    /** 每首歌 + 每个目标档位最多自动重取一次 */
+    internal val retryBudget = QualityRetryBudget()
+
     /**
-     * 实际拿到的音质（显示用）：FLAC 就是无损；MP3 按文件大小和时长估码率，
+     * 请求档位是否被实际拿到的档位满足：
+     *   STANDARD 接受任何可播放音频；HIGH 接受 HIGH / LOSSLESS；LOSSLESS 必须是真无损。
+     * 注意 192K 与 320K 在播放器里同属 HIGH，但 MP3 永远不能算 LOSSLESS。
+     */
+    fun satisfies(actual: AudioQuality, wanted: AudioQuality): Boolean = when (wanted) {
+        AudioQuality.STANDARD -> true
+        AudioQuality.HIGH -> actual == AudioQuality.HIGH || actual == AudioQuality.LOSSLESS
+        AudioQuality.LOSSLESS -> actual == AudioQuality.LOSSLESS
+    }
+
+    internal fun inspect(bytes: ByteArray, durationMs: Long): AudioInspection = AudioQualityProbe.inspect(bytes, durationMs)
+
+    /**
+     * 实际拿到的音质（显示用）：FLAC 就是无损；MP3 / Ogg 按文件大小和时长估码率，
      * 接近 320 / 192 / 128 的就显示成那一档
      */
-    fun describe(bytes: ByteArray, durationMs: Long): String {
-        if (Mp3Probe.kind(bytes) == "flac") return "FLAC"
-        if (durationMs <= 0) return ""
-        val kbps = bytes.size * 8.0 / durationMs
-        return when {
-            kbps >= 280 -> "320K"
-            kbps >= 170 -> "192K"
-            kbps >= 100 -> "128K"
-            else -> "${Math.round(kbps)}K"
-        }
-    }
+    fun describe(bytes: ByteArray, durationMs: Long): String = AudioQualityProbe.inspect(bytes, durationMs).label
 }

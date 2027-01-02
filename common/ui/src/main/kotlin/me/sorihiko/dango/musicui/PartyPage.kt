@@ -63,6 +63,66 @@ internal class PartyPage(private val screen: MusicScreen) {
         }
 
         if (role == ListenParty.Role.NONE) {
+            if (ServerTransport.connected) {
+                ListenParty.refreshRooms()
+                ui.text(I18n.text("ROOMS ON THIS SERVER"), x, y, 10f, Theme.TEXT_TERTIARY, Theme.FONT_SEMIBOLD)
+                val refreshLabel = I18n.text("Refresh")
+                val rw = ui.width(refreshLabel, 10f, Theme.FONT_SEMIBOLD) + 26f
+                ui.pill(LayoutBounds(area.right - rw, y - 5f, rw, 24f), Color(1f, 1f, 1f, 0.10f), refreshLabel, "↻") {
+                    ListenParty.refreshRooms(force = true)
+                }
+                y += 18f
+                val rooms = ListenParty.roomList
+                when {
+                    ListenParty.roomListLoading && rooms.isEmpty() -> {
+                        ui.text(I18n.text("Loading rooms..."), x, y, 11f, Theme.TEXT_SECONDARY)
+                        y += 22f
+                    }
+                    ListenParty.roomListSupported == false -> {
+                        ui.text(ui.trim(I18n.text("Server room list unavailable; enter a room code below."), area.right - x, 10.5f),
+                            x, y, 10.5f, Theme.TEXT_SECONDARY)
+                        y += 20f
+                    }
+                    rooms.isEmpty() -> {
+                        ui.text(I18n.text("No open rooms on this server yet"), x, y, 10.5f, Theme.TEXT_TERTIARY)
+                        y += 20f
+                    }
+                    else -> {
+                        val rowW = (area.right - x).coerceAtMost(520f)
+                        val shown = minOf(3, rooms.size)
+                        for (i in 0 until shown) {
+                            val room = rooms[i]
+                            val row = LayoutBounds(x, y, rowW, 34f)
+                            ui.card(row, if (ui.hover(row)) Theme.CARD_HOVER else Theme.CARD, 9f)
+                            ui.text(room.code, row.x + 10f, row.y + 5f, 12f, Theme.TEXT_PRIMARY, Theme.FONT_SEMIBOLD)
+                            val codeW = ui.width(room.code, 12f, Theme.FONT_SEMIBOLD)
+                            val meta = (room.hostName.ifEmpty { "-" }) + " · " + room.members + I18n.text(" members")
+                            val badge = if (room.memberControl) I18n.text("Members can control") else I18n.text("Host only")
+                            val badgeW = ui.width(badge, 9f, Theme.FONT_SEMIBOLD) + 14f
+                            val badgeX = row.right - badgeW - 8f
+                            ui.card(LayoutBounds(badgeX, row.y + 6f, badgeW, 16f),
+                                Color(1f, 1f, 1f, if (room.memberControl) 0.10f else 0.07f), 8f)
+                            ui.text(badge, badgeX + 7f, row.y + 9f, 9f, Theme.TEXT_SECONDARY, Theme.FONT_SEMIBOLD)
+                            val metaMax = (badgeX - (row.x + 16f + codeW) - 6f).coerceAtLeast(20f)
+                            ui.text(ui.trim(meta, metaMax, 10f, Theme.FONT_MEDIUM), row.x + 16f + codeW, row.y + 7f, 10f, Theme.TEXT_SECONDARY, Theme.FONT_MEDIUM)
+                            val track = if (room.track.isNotEmpty()) room.track + (if (room.artists.isNotEmpty()) " - " + room.artists else "") else I18n.text("Idle")
+                            ui.text(ui.trim(track, row.width - 20f, 9.5f), row.x + 10f, row.y + 20f, 9.5f, Theme.TEXT_TERTIARY)
+                            if (!ListenParty.busy) {
+                                ui.hits += row to {
+                                    codeFocused = false
+                                    ListenParty.join(room.code)
+                                }
+                            }
+                            y += 38f
+                        }
+                        if (rooms.size > shown) {
+                            ui.text(I18n.text("And ") + (rooms.size - shown) + I18n.text(" more"), x + 4f, y, 10f, Theme.TEXT_TERTIARY)
+                            y += 16f
+                        }
+                        y += 4f
+                    }
+                }
+            }
             ui.pill(LayoutBounds(x, y, 190f, 38f), RED, if (ListenParty.busy) I18n.text("Working...") else I18n.text("Create a room"), "♬") { ListenParty.create() }
             y += 62f
             ui.text(I18n.text("OR JOIN WITH A ROOM CODE"), x, y, 10f, Theme.TEXT_TERTIARY, Theme.FONT_SEMIBOLD)
@@ -100,6 +160,15 @@ internal class PartyPage(private val screen: MusicScreen) {
             }
             y += 66f
 
+            if (screen.syncBadgeEnabled()) {
+                val badge = ListenParty.diagnostics()
+                val bw = (area.right - x).coerceAtMost(560f)
+                ui.card(LayoutBounds(x, y, bw, 22f), Theme.CARD, 8f)
+                ui.text(ui.trim(badge.summary(), bw - 16f, 9.5f, Theme.FONT_MEDIUM), x + 8f, y + 6.5f, 9.5f,
+                    Theme.TEXT_SECONDARY, Theme.FONT_MEDIUM)
+                y += 28f
+            }
+
             val list = ListenParty.members
             ui.text(I18n.text("IN THIS ROOM · ") + list.size, x, y, 10f, Theme.TEXT_TERTIARY, Theme.FONT_SEMIBOLD)
             y += 18f
@@ -109,7 +178,8 @@ internal class PartyPage(private val screen: MusicScreen) {
             val limit = area.bottom - below
             var drawn = 0
             for (m in list.take(10)) {
-                val failed = m.failedTrack.isNotEmpty() && m.failedTrack == me.sorihiko.dango.music.MusicPlayer.current?.key
+                val failedName = ListenParty.failureFor(m)
+                val failed = failedName != null
                 val rh = if (failed) 52f else 34f
                 // 不是最后一位时还要给"还有 N 人"那一行留地方；一位都放不下就不列（按钮不能被挤出去）
                 if (y + rh + (if (drawn < list.size - 1) 22f else 0f) > limit) break
@@ -121,7 +191,8 @@ internal class PartyPage(private val screen: MusicScreen) {
                 ui.icon(m.name.take(1).uppercase(), av.x + 11f, av.y + 11f, 11f, Theme.TEXT_PRIMARY)
                 val label = m.name + (if (m.uid == ListenParty.transport.uid) I18n.text("  (you)") else "")
                 ui.text(ui.trim(label, 200f, 12f), av.right + 10f, row.y + 11f, 12f, Theme.TEXT_PRIMARY, Theme.FONT_MEDIUM)
-                if (failed) ui.text(I18n.text("Unable to play this song"), av.right + 10f, row.y + 32f, 10f, RED)
+                if (failedName != null) ui.text(ui.trim(I18n.text("Unable to play: ") + failedName, row.width - 52f, 10f),
+                    av.right + 10f, row.y + 32f, 10f, RED)
                 if (m.uid == ListenParty.hostUid) {
                     val hb = LayoutBounds(row.right - 54f, row.y + 8f, 44f, 18f)
                     ctx.drawShape(hb, ShapeStyle(RED.copy(a = 0.25f), 9f))

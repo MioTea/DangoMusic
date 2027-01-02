@@ -125,14 +125,33 @@ object QqMusicSource : MusicSourceApi {
     }
 
     override fun search(query: String): List<NeteaseTrack> {
-        val response = json("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=40&w=${SourceHttp.enc(query)}")
+        val params = JsonObject().apply {
+            addProperty("query", query)
+            addProperty("num_per_page", 40)
+            addProperty("page_num", 1)
+        }
+        // 旧版 client_search_cp 缺少完整参数时现在会返回 HTTP 500 空包；优先走桌面客户端的 musicu 搜索接口。
+        val desktop = try {
+            val data = musicu("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", params, NativeAccounts.get(source), 19, 2201)
+            parseSearch(data)
+        } catch (e: Exception) {
+            me.sorihiko.dango.DangoLogger.warn("QQ Music desktop search failed: {}; trying legacy endpoint", e.javaClass.simpleName)
+            null
+        }
+        if (desktop != null) return desktop
+        val response = json(
+            "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=40&w=${SourceHttp.enc(query)}" +
+                "&cr=1&new_json=1&remoteplace=txt.yqq.song&t=0&aggr=1&lossless=0&flag_qc=0",
+        )
         check(response.number("code") == 0L) { "QQ search rejected" }
         return parseSearch(response)
     }
 
     internal fun parseSearch(response: JsonObject): List<NeteaseTrack> {
-        val list = response.getAsJsonObject("data")?.getAsJsonObject("song")?.getAsJsonArray("list") ?: return emptyList()
-        return list.mapNotNull { entry -> parseTrack(entry.asJsonObject) }
+        val data = response.obj("data") ?: response
+        val song = data.obj("body")?.obj("song") ?: data.obj("song") ?: return emptyList()
+        val list = song.array("list")
+        return list.mapNotNull { entry -> entry.takeIf { it.isJsonObject }?.asJsonObject?.let(::parseTrack) }.distinctBy { it.key }
     }
 
     internal fun parseTrack(song: JsonObject): NeteaseTrack? {

@@ -4,11 +4,15 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import me.sorihiko.dango.DangoLogger
 import me.sorihiko.dango.DangoMusic
+import me.sorihiko.dango.i18n.I18n
 import me.sorihiko.dango.music.MusicPlayer
 import me.sorihiko.dango.music.NeteaseTrack
 import me.sorihiko.dango.music.MusicSource
+import me.sorihiko.dango.music.PlaybackPolicy
 
 import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -52,6 +56,35 @@ object ListenParty {
 
     class Member(val uid: String, val name: String, val failedTrack: String = "")
 
+    /** 房主收到的新失败提示（去重后每成员 + 每首歌只发一条，界面用轻量状态条展示） */
+    data class FailureNotice(val id: Long, val memberName: String, val trackName: String, val count: Int)
+
+    /** 一起听歌同步诊断快照；只读，不触发任何网络请求。 */
+    data class SyncDiagnostics(
+        val transport: String,
+        val rttMs: Long,
+        val clockOffsetMs: Long,
+        val clockErrorMs: Long,
+        val driftMs: Double?,
+        val correctorBypassed: Boolean,
+        val correctorRatio: Double,
+        val waitingStartAt: Boolean,
+        val hardSyncCount: Int,
+    ) {
+        fun summary(): String {
+            val drift = driftMs?.let { String.format(Locale.ROOT, "%+.0fms", it) } ?: "-"
+            val pcm = if (correctorBypassed) "bypass" else String.format(Locale.ROOT, "x%.3f", correctorRatio)
+            return buildString {
+                append(transport).append(" · RTT ").append(rttMs).append("ms ±").append(clockErrorMs).append("ms")
+                append(" · offset ").append(if (clockOffsetMs >= 0) "+" else "").append(clockOffsetMs).append("ms")
+                append(" · drift ").append(drift)
+                append(" · PCM ").append(pcm)
+                if (waitingStartAt) append(" · wait startAt")
+                append(" · hard ").append(hardSyncCount)
+            }
+        }
+    }
+
     /**
      * 房主写出的播放状态。带可选字段 startAt 时（新版房主）：
      *   - 语义保持旧字段原义：pos 是 at 时刻的歌曲位置；此时 at == startAt
@@ -87,6 +120,25 @@ object ListenParty {
     @Volatile var busy = false
         private set
 
+    /** 当前服务器房间列表（只读摘要） */
+    @Volatile var roomList: List<PartyRoomSummary> = emptyList()
+        private set
+    @Volatile var roomListLoading = false
+        private set
+    /** null = 还没查过；true = 支持；false = 旧版服务端 / 网络失败，界面显示手输兜底 */
+    @Volatile var roomListSupported: Boolean? = null
+        private set
+    @Volatile private var roomListAt = 0L
+
+    /** 房主侧最新成员失败提示；界面比较 id 变化，只提示一次 */
+    @Volatile var failureNotice: FailureNotice? = null
+        private set
+    private var failureNoticeSerial = 0L
+    private val failureTracker = MemberFailureTracker()
+    private val knownTrackNames = ConcurrentHashMap<String, String>()
+    @Volatile private var hardSyncCount = 0
+    @Volatile private var lastDriftMs: Double? = null
+
     /** 同步层：开房 / 加入时选好（当前服务器能用就用服务器，否则 Firebase），在房间里不再换 */
     @Volatile var transport: PartyTransport = Firebase
 
@@ -97,6 +149,41 @@ object ListenParty {
         if (role != Role.NONE || !probing.compareAndSet(false, true)) return
         worker.execute {
             try { ServerTransport.ready() } finally { probing.set(false) }
+        }
+    }
+
+    /**
+     * 刷新当前服务器的房间列表。3 秒内自动调用不重复请求；手动点刷新传 [force] = true。
+     * 旧版服务端 / 网络失败时把 [roomListSupported] 设为 false，界面保留手输房间码入口。
+     */
+    fun refreshRooms(force: Boolean = false) {
+        if (role != Role.NONE || !ServerTransport.connected) return
+        if (roomListLoading) return
+        if (!force && roomListSupported != null) return
+        roomListLoading = true
+        roomListAt = System.currentTimeMillis()
+        worker.execute {
+            try {
+                val result = ServerTransport.listRooms()
+                when (result) {
+                    is RoomListResult.Ok -> {
+                        roomList = result.rooms
+                        roomListSupported = true
+                    }
+                    RoomListResult.Unsupported -> {
+                        roomList = emptyList()
+                        roomListSupported = false
+                    }
+                    RoomListResult.Failed -> {
+                        if (roomListSupported == null) roomListSupported = false
+                    }
+                }
+            } catch (_: Exception) {
+                if (roomListSupported == null) roomListSupported = false
+            } finally {
+                roomListLoading = false
+                roomListAt = System.currentTimeMillis()
+            }
         }
     }
 
@@ -112,6 +199,10 @@ object ListenParty {
                 status = "You left the server, so the Listen Together room has closed."
             }
             transport = Firebase
+            roomList = emptyList()
+            roomListLoading = false
+            roomListSupported = null
+            roomListAt = 0L
         }
     }
 
@@ -258,9 +349,11 @@ object ListenParty {
     private fun newCode(): String =
         "D-" + (1..CODE_LENGTH).map { CODE_ALPHABET[rng.nextInt(CODE_ALPHABET.length)] }.joinToString("")
 
-    fun supportsSource(source: MusicSource): Boolean = source == MusicSource.NETEASE ||
+    fun supportsSource(source: MusicSource): Boolean = source != MusicSource.LOCAL && (
+        source == MusicSource.NETEASE ||
         (source == MusicSource.QQ && (role == Role.NONE || roomProtocol >= 2)) ||
         (source == MusicSource.KUGOU && (role == Role.NONE || roomProtocol >= 3))
+    )
 
     /**
      * 房主超过 [ABANDONED_MS] 没心跳的房间算废弃，可以被新房间接管。
@@ -277,6 +370,10 @@ object ListenParty {
 
     fun create() {
         if (busy || role != Role.NONE) return
+        if (MusicPlayer.current?.source == MusicSource.LOCAL) {
+            status = PlaybackPolicy.LOCAL_IN_PARTY
+            return
+        }
         if (MusicPlayer.current?.let { me.sorihiko.dango.music.CloudDrives.privateTrack(it) } == true) {
             status = "Switch away from the private Kugou cloud track before creating a room."
             return
@@ -336,6 +433,7 @@ object ListenParty {
                         optimisticUntilNano = 0L
                         lastClockResyncNano = System.nanoTime()
                         lastHeartbeat = System.currentTimeMillis()
+                        beginSession()
                         startListening()
                         status = ""
                         return@execute
@@ -401,7 +499,12 @@ object ListenParty {
                 roomProtocol = protocol
                 requestedKey = ""
                 MusicPlayer.followMode = true
+                if (MusicPlayer.current?.source == MusicSource.LOCAL) {
+                    MusicPlayer.stop()
+                    MusicPlayer.message = PlaybackPolicy.LOCAL_IN_PARTY
+                }
                 lastHeartbeat = System.currentTimeMillis()
+                beginSession()
                 apply(room.asJsonObject)
                 notifyTick()
                 startListening()
@@ -453,6 +556,27 @@ object ListenParty {
         MusicPlayer.followMode = false
         MusicPlayer.clearPendingHostStart()
         reportedRoom = ""
+        failureTracker.reset()
+        knownTrackNames.clear()
+        failureNotice = null
+        hardSyncCount = 0
+        lastDriftMs = null
+        roomList = emptyList()
+        roomListLoading = false
+        roomListSupported = null
+        roomListAt = 0L
+    }
+
+    /** 加入 / 创建新房间时清空上一间房的去重与诊断状态（房间列表也刷新） */
+    private fun beginSession() {
+        failureTracker.reset()
+        knownTrackNames.clear()
+        failureNotice = null
+        hardSyncCount = 0
+        lastDriftMs = null
+        roomList = emptyList()
+        roomListLoading = false
+        roomListAt = 0L
     }
 
     /** 成员：重新和房主对齐（自己点了别的歌之后想回来时用） */
@@ -461,6 +585,8 @@ object ListenParty {
         optimisticUntilNano = 0L
         optimisticRemoteAt = 0L
         lastHardSyncNano = 0L
+        hardSyncCount = 0
+        lastDriftMs = null
     }
 
     /** 房主：打开 / 关闭"允许成员控制" */
@@ -486,9 +612,13 @@ object ListenParty {
      */
     fun requestPlayList(tracks: List<NeteaseTrack>, start: Int) {
         val track = tracks.getOrNull(start) ?: return
+        if (track.source == MusicSource.LOCAL) {
+            status = PlaybackPolicy.LOCAL_IN_PARTY
+            return
+        }
         if (!canControl || !supportsSource(track.source)) return
         if (me.sorihiko.dango.music.CloudDrives.privateTrack(track)) {
-            status = "Private Kugou cloud tracks cannot be shared in Listen Together. Leave the room to play them."
+            status = PlaybackPolicy.PRIVATE_CLOUD_IN_PARTY
             return
         }
         requestedKey = track.key
@@ -602,14 +732,9 @@ object ListenParty {
         hostName = room.get("hostName")?.asString ?: ""
         memberControl = room.get("memberControl")?.takeIf { it.isJsonPrimitive }?.asBoolean
         val now = transport.serverNow()
-        members = (room.get("members") as? JsonObject)?.entrySet()?.mapNotNull { (uid, v) ->
-            val o = v as? JsonObject ?: return@mapNotNull null
-            val seen = o.get("lastSeen")?.let { if (it.isJsonPrimitive) it.asLong else 0L } ?: 0L
-            if (now - seen > MEMBER_TIMEOUT_MS) null else Member(uid, o.get("name")?.asString ?: "?", o.get("failedTrack")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
-        }?.sortedBy { if (it.uid == hostUid) 0 else 1 } ?: emptyList()
 
         val st = room.get("state") as? JsonObject
-        remote = if (st == null) null else try {
+        val parsedRemote = if (st == null) null else try {
             val track = PartyTrackCodec.read(st)
             if (track == null || !supportsSource(track.source)) null else RemoteState(
                 track = track,
@@ -622,10 +747,20 @@ object ListenParty {
         } catch (_: Exception) {
             null
         }
+        remote = parsedRemote
+        parsedRemote?.track?.let(::rememberTrack)
+
+        val parsedMembers = (room.get("members") as? JsonObject)?.entrySet()?.mapNotNull { (uid, v) ->
+            val o = v as? JsonObject ?: return@mapNotNull null
+            val seen = o.get("lastSeen")?.let { if (it.isJsonPrimitive) it.asLong else 0L } ?: 0L
+            if (now - seen > MEMBER_TIMEOUT_MS) null else Member(uid, o.get("name")?.asString ?: "?", o.get("failedTrack")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
+        }?.sortedBy { if (it.uid == hostUid) 0 else 1 } ?: emptyList()
+        members = parsedMembers
+        observeMemberFailures(parsedMembers)
 
         if (role == Role.HOST) {
             val r = PartyRequest.read(room.get("req") as? JsonObject)
-            if (PartyRequest.accept(r, lastReqId, hostUid, members.map { it.uid }, memberControl == true, now)) {
+            if (PartyRequest.accept(r, lastReqId, hostUid, parsedMembers.map { it.uid }, memberControl == true, now)) {
                 lastReqId = r!!.id
                 pendingReq = r
             } else if (r != null && lastReqId.isEmpty()) {
@@ -633,6 +768,66 @@ object ListenParty {
                 lastReqId = r.id
             }
         }
+    }
+
+    /** 当前房间正在播放的歌曲 key（房主用自己的播放器，成员用房主同步来的状态） */
+    fun currentTrackKey(): String? {
+        if (role == Role.HOST) return MusicPlayer.current?.key ?: remote?.track?.key
+        if (role == Role.MEMBER) return remote?.track?.key
+        return null
+    }
+
+    /** 成员列表用：该成员是否在当前歌曲上失败；返回可显示的歌名，否则 null */
+    fun failureFor(member: Member): String? {
+        val cur = currentTrackKey() ?: return null
+        val key = failureTracker.activeFor(member.uid, cur)
+            ?: member.failedTrack.takeIf { it.isNotEmpty() && it == cur }
+            ?: return null
+        return resolveTrackName(key)
+    }
+
+    private fun rememberTrack(track: NeteaseTrack?) {
+        if (track == null || track.name.isEmpty()) return
+        if (knownTrackNames.size > 512) knownTrackNames.clear()
+        knownTrackNames[track.key] = track.name
+    }
+
+    private fun resolveTrackName(key: String): String =
+        knownTrackNames[key]
+            ?: MusicPlayer.current?.takeIf { it.key == key }?.name
+            ?: remote?.track?.takeIf { it.key == key }?.name
+            ?: MusicPlayer.queue.firstOrNull { it.key == key }?.name
+            ?: I18n.text("this song")
+
+    private fun observeMemberFailures(list: List<Member>) {
+        if (role == Role.NONE) return
+        val notices = failureTracker.observe(list, currentTrackKey(), ::resolveTrackName, role == Role.HOST)
+        if (notices.isEmpty()) return
+        val first = notices[0]
+        failureNoticeSerial++
+        failureNotice = FailureNotice(failureNoticeSerial, first.memberName, first.trackName, notices.size)
+        DangoLogger.info("Listen Together: {} member playback failure notice(s)", notices.size)
+    }
+
+    /**
+     * 只读同步诊断快照：传输层、最新 RTT、时钟偏移 / 估计误差、当前 drift、
+     * PcmDriftCorrector 状态与硬纠正次数。不发起网络请求，可在渲染线程调用。
+     */
+    fun diagnostics(): SyncDiagnostics {
+        val net = transport
+        val drift = if (role == Role.MEMBER) lastDriftMs else null
+        val offset = (net.serverNow() - System.currentTimeMillis()).toDouble()
+        return SyncDiagnostics(
+            transport = if (net === ServerTransport) "Server" else "Firebase",
+            rttMs = net.clockRttMs,
+            clockOffsetMs = kotlin.math.round(offset).toLong(),
+            clockErrorMs = net.clockErrorMs,
+            driftMs = drift,
+            correctorBypassed = MusicPlayer.driftBypassed,
+            correctorRatio = MusicPlayer.driftRatio,
+            waitingStartAt = MusicPlayer.partyStartWaiting,
+            hardSyncCount = hardSyncCount,
+        )
     }
 
     @Volatile private var reportedRoom = ""
@@ -670,6 +865,8 @@ object ListenParty {
             runRequest(it)
         }
         val cur = MusicPlayer.current ?: return
+        rememberTrack(cur)
+        failureTracker.switchTrack(cur.key)
         if (!supportsSource(cur.source)) return
         if (me.sorihiko.dango.music.CloudDrives.privateTrack(cur)) return
         // 房主准备齐播：先等 MusicPlayer 给出 startAt 信息（一般几毫秒），期间别发旧状态的抢跑包
@@ -709,6 +906,8 @@ object ListenParty {
     /** 房主执行成员的请求（不用确认），执行完 [hostTick] 会照常把新状态发出去 */
     private fun runRequest(r: PartyRequest) {
         DangoLogger.info("Listen Together: member request {}", r.op)
+        r.track?.let(::rememberTrack)
+        r.tracks.forEach(::rememberTrack)
         when (r.op) {
             PartyRequest.PLAY -> r.track?.let { track ->
                 if (!supportsSource(track.source)) return@let
@@ -809,9 +1008,14 @@ object ListenParty {
     }
 
     private fun followTick() {
-        val s = remote ?: return
+        val s = remote
+        if (s == null) {
+            lastDriftMs = null
+            return
+        }
         val cur = MusicPlayer.current
         if (cur?.key != s.track.key || (MusicPlayer.state == MusicPlayer.State.ERROR && requestedKey != s.track.key)) {
+            lastDriftMs = null
             if (requestedKey != s.track.key) {
                 requestedKey = s.track.key
                 MusicPlayer.playTrackAt(s.track, { expectedPos(s) }, !s.playing)
@@ -820,7 +1024,10 @@ object ListenParty {
             return
         }
         val st = MusicPlayer.state
-        if (st == MusicPlayer.State.LOADING || st == MusicPlayer.State.ERROR) return
+        if (st == MusicPlayer.State.LOADING || st == MusicPlayer.State.ERROR) {
+            lastDriftMs = null
+            return
+        }
         val nowNano = System.nanoTime()
         // 房主已经针对这次本地操作写出新状态：乐观保护立刻结束，马上按房主状态对齐
         if (optimisticUntilNano != 0L && s.at != optimisticRemoteAt) optimisticUntilNano = 0L
@@ -833,22 +1040,27 @@ object ListenParty {
         val scheduledWait = s.playing && startAt != null && nowServer < startAt
         if (scheduledWait && localPlaying && !MusicPlayer.isPartyStartWaiting()) {
             // 房主已经排好 startAt 齐播：本地若提前放起来了，回到 pos 等同一个 startAt
+            lastDriftMs = null
             MusicPlayer.syncTo(s.pos, true)
             lastHardSyncNano = nowNano
             return
         }
         if (s.playing != localPlaying) {
             // 播放 / 暂停切换立即对齐（带 startAt 时 MusicPlayer 解码线程会等到 startAt 再出声）
+            lastDriftMs = null
             MusicPlayer.syncTo(exp, s.playing)
             lastHardSyncNano = nowNano
             return
         }
         val drift = MusicPlayer.positionMs - exp
+        lastDriftMs = drift.toDouble()
         val threshold = if (s.playing) HARD_SYNC_MS else PAUSED_SYNC_MS
         if (abs(drift) > threshold && nowNano - lastHardSyncNano >= HARD_SYNC_COOLDOWN_MS * 1_000_000L) {
             // 播放中 > 350ms 不靠重采样变调追，直接硬 seek；20..350ms 交给 PcmDriftCorrector
+            lastDriftMs = null
             MusicPlayer.syncTo(exp, s.playing)
             lastHardSyncNano = nowNano
+            hardSyncCount++
         }
     }
 }
