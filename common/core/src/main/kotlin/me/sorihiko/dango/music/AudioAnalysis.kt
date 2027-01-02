@@ -132,7 +132,7 @@ internal object AudioAnalysis {
             val relativeGate = audible.average() * 0.1
             val gated = audible.filter { it >= relativeGate }
             val rms = sqrt(gated.average())
-            val gain = minOf(0.125 / rms, if (peak > 0) 0.98 / peak else 1.0)
+            val gain = minOf(0.125 / rms, if (peak > 0) 0.90 / peak else 1.0)
             return gain.coerceIn(0.05, 2.0).toFloat()
         }
     }

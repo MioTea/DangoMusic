@@ -43,7 +43,7 @@ class Equalizer(private val channels: Int, private val rate: Int) {
         fun autoPreampDb(gains: FloatArray): Float = -peakDb(gains)
 
         private fun design(f0: Float, gainDb: Float, rate: Int): Coef? {
-            if (abs(gainDb) < 0.01f || f0 >= rate * 0.45f) return null
+            if (!gainDb.isFinite() || abs(gainDb) < 0.01f || f0 >= rate * 0.45f) return null
             val a = 10.0.pow(gainDb / 40.0)
             val w0 = 2.0 * PI * f0 / rate
             val alpha = sin(w0) / (2.0 * Q)
@@ -84,7 +84,8 @@ class Equalizer(private val channels: Int, private val rate: Int) {
             coefs[i] = c
             applied[i] = gains[i]
         }
-        preamp = 10f.pow(autoPreampDb(gains) / 20f)
+        val computedPreamp = 10f.pow(autoPreampDb(gains) / 20f)
+        preamp = if (computedPreamp.isFinite()) computedPreamp else 1f
     }
 
     fun process(pcm: ShortArray, len: Int, gains: FloatArray) {
@@ -114,20 +115,54 @@ class Equalizer(private val channels: Int, private val rate: Int) {
         }
     }
 
+    /** 输出未限幅的浮点样本到 [out]，供后续环节（如环境音效）统一在最后做一次软限幅，避免双重压缩失真 */
+    fun processToFloat(pcm: ShortArray, len: Int, gains: FloatArray, out: FloatArray) {
+        update(gains)
+        val frames = len / channels
+        val g = preamp
+        for (f in 0 until frames) {
+            for (ch in 0 until channels) {
+                val idx = f * channels + ch
+                var x = pcm[idx] * g
+                for (b in 0 until BANDS) {
+                    val c = coefs[b] ?: continue
+                    val s = state[b]
+                    val o = ch * 4
+                    val y = c.b0 * x + c.b1 * s[o] + c.b2 * s[o + 1] - c.a1 * s[o + 2] - c.a2 * s[o + 3]
+                    s[o + 1] = s[o]; s[o] = x
+                    s[o + 3] = s[o + 2]; s[o + 2] = y
+                    x = y
+                }
+                if (!x.isFinite()) {
+                    broken = true
+                    out[idx] = 0f
+                } else {
+                    out[idx] = x
+                }
+            }
+        }
+        if (broken) {
+            broken = false
+            for (st in state) java.util.Arrays.fill(st, 0f)
+        }
+    }
+
     private var broken = false
 
-    /** 软限幅：26000 以下原样，以上用 tanh 压进剩下的余量里 */
+    /** 软限幅：29500 以下原样，以上用 tanh 压进 32760 以内，避免削波与过早失真 */
     private fun limit(x: Float): Short {
         if (!x.isFinite()) {
             broken = true
             return 0
         }
-        val knee = 26000f
+        val knee = 29500f
+        val ceil = 32760f
         val ax = abs(x)
         if (ax <= knee) return x.toInt().toShort()
-        val room = 32767f - knee
+        val room = ceil - knee
         val y = knee + room * tanh((ax - knee) / room)
-        return (if (x < 0) -y else y).toInt().toShort()
+        val clamped = y.toInt().coerceAtMost(32766)
+        return (if (x < 0) -clamped else clamped).toShort()
     }
 }
 

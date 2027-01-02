@@ -57,9 +57,10 @@ object EnvironmentAudio {
         var wet = 0f
         var gain = 1f
         if (room != null && room.finite) {
-            val enclosed = room.enclosure
+            val enclosed = room.enclosure.coerceIn(0f, 1f)
+            val decaySec = room.decaySeconds.coerceIn(0.05f, 10f)
             // 越封闭、混响越长，回声越明显；空旷的地方基本是干声
-            wet = MAX_WET * enclosed.pow(1.5f) * (room.decaySeconds / 0.5f).coerceAtMost(1f)
+            wet = MAX_WET * enclosed.pow(1.5f) * (decaySec / 0.5f).coerceAtMost(1f)
             // 封闭的地方变闷：硬墙只闷一点（主要靠回声听出空间），软墙（羊毛、雪）把高音吸掉，像被棉花包住，音量也小一点
             val closed = enclosed * enclosed
             val soft = ((room.absorption - 0.1f) / 0.5f).coerceIn(0f, 1f)
@@ -67,11 +68,11 @@ object EnvironmentAudio {
             val softCutoff = exp(ln(OPEN_CUTOFF) + (ln(SOFT_ROOM_CUTOFF) - ln(OPEN_CUTOFF)) * closed)
             cutoff = exp(ln(hardCutoff) + (ln(softCutoff) - ln(hardCutoff)) * soft)
             gain *= 1f - 0.2f * closed * soft
-            targetDecay = room.decaySeconds
-            targetEarly = room.earlyDelayMs
+            targetDecay = decaySec
+            targetEarly = room.earlyDelayMs.coerceIn(0f, MAX_EARLY_MS)
             // 软的材质吸高音多：回声尾巴更暗
             targetDamping = (0.15f + room.absorption * 1.5f).coerceIn(0.1f, 0.85f)
-            targetPan = room.pan * enclosed
+            targetPan = (room.pan * enclosed).coerceIn(-1f, 1f)
         }
         if (env.underwater) {
             cutoff = minOf(cutoff, WATER_CUTOFF)
@@ -128,7 +129,27 @@ object EnvironmentAudio {
 
     /** 处理一帧（交错存放的 16 位样本，[length] 是样本总数），原地修改 */
     fun process(pcm: ShortArray, length: Int, channels: Int, sampleRate: Int, frameMs: Float) {
+        processInternal(pcm, null, pcm, length, channels, sampleRate, frameMs)
+    }
+
+    /** 处理一帧浮点样本（例如均衡器输出，避免中间多做一次软限幅），只在最后统一软限幅并写回 [output] */
+    fun process(input: FloatArray, output: ShortArray, length: Int, channels: Int, sampleRate: Int, frameMs: Float) {
+        processInternal(null, input, output, length, channels, sampleRate, frameMs)
+    }
+
+    private fun processInternal(
+        inputShorts: ShortArray?,
+        inputFloats: FloatArray?,
+        output: ShortArray,
+        length: Int,
+        channels: Int,
+        sampleRate: Int,
+        frameMs: Float,
+    ) {
         if (!paramsFinite()) restoreParams()
+        var prevWet = wet
+        var prevEarly = early
+        var prevGain = gain
         val k = 1f - exp(-frameMs / SMOOTH_MS)
         cutoff = exp(ln(cutoff) + (ln(targetCutoff) - ln(cutoff)) * k)
         wet += (targetWet - wet) * k
@@ -138,15 +159,36 @@ object EnvironmentAudio {
         pan += (targetPan - pan) * k
         gain += (targetGain - gain) * k
         val filtering = cutoff < OPEN_CUTOFF * 0.97f
-        val reverb = wet > 0.002f
-        if (!filtering && !reverb && gain > 0.999f) return
+        val reverb = wet > 0.002f || prevWet > 0.002f
+        if (!filtering && !reverb && gain > 0.999f && prevGain > 0.999f) {
+            wetEnv = 0f
+            if (inputFloats != null) {
+                for (idx in 0 until length) output[idx] = limit(inputFloats[idx])
+                if (broken) broken = false
+            }
+            return
+        }
 
         val ch = channels.coerceIn(1, 2)
-        if (sampleRate != rate) setup(sampleRate)
+        if (sampleRate != rate) {
+            setup(sampleRate)
+            prevWet = wet
+            prevEarly = early
+            prevGain = gain
+        }
+        if (!reverb) wetEnv = 0f
         if (filtering && cutoff != coefCutoff) lowPass(cutoff)
         if (reverb) updateFeedback()
-        // 早期反射各次的延迟（采样数）和左右分配
-        val baseDelay = early / 1000f * rate
+        // 早期反射与后期预延迟按样本平滑过渡，避免玩家移动时帧边界或取整跳点发出咔哒声
+        val frameCount = length / ch
+        val invFrames = if (frameCount > 0) 1f / frameCount else 0f
+        val startBaseDelay = prevEarly / 1000f * rate
+        val baseDelayStep = (early / 1000f * rate - startBaseDelay) * invFrames
+        val wetStep = (wet - prevWet) * invFrames
+        val gainStep = (gain - prevGain) * invFrames
+        var curBaseDelay = startBaseDelay
+        var curWet = prevWet
+        var curGain = prevGain
         val tapLeft = FloatArray(TAP_TIMES.size)
         val tapRight = FloatArray(TAP_TIMES.size)
         for (t in TAP_TIMES.indices) {
@@ -155,14 +197,17 @@ object EnvironmentAudio {
             tapLeft[t] = TAP_GAINS[t] * (1f - side) * 0.5f
             tapRight[t] = TAP_GAINS[t] * (1f + side) * 0.5f
         }
-        val lateDelay = (baseDelay * 1.5f).toInt()
         val out = FloatArray(2)
         val dry = FloatArray(2)
+        val wetRoom = WET_RAW_CEIL - WET_RAW_KNEE
         var i = 0
         while (i + ch - 1 < length) {
+            curBaseDelay += baseDelayStep
+            curWet += wetStep
+            curGain += gainStep
             var mono = 0f
             for (c in 0 until ch) {
-                var v = pcm[i + c].toFloat()
+                var v = if (inputFloats != null) inputFloats[i + c] else inputShorts!![i + c].toFloat()
                 if (filtering) {
                     val y = b0 * v + b1 * x1[c] + b2 * x2[c] - a1 * y1[c] - a2 * y2[c]
                     x2[c] = x1[c]; x1[c] = v
@@ -173,28 +218,35 @@ object EnvironmentAudio {
                 mono += v
             }
             if (reverb) {
-                reverbSample(mono / ch, baseDelay, tapLeft, tapRight, lateDelay, out)
-                // 湿声的峰值随音乐内容在原声的 2～6 倍之间摆（梳状滤波器只按平均能量归一，管不住尖峰），
-                // 固定系数要么破音、要么听不见回声：湿声单独跟着峰值走，尖峰来了快压，过去了慢慢放（#65）
-                var wl = out[0] * wet
-                var wr = out[1] * wet
-                val wetPeak = max(kotlin.math.abs(wl), kotlin.math.abs(wr))
-                wetEnv += (wetPeak - wetEnv) * (if (wetPeak > wetEnv) wetAttack else wetRelease)
-                if (wetEnv > WET_CEIL) {
-                    val comp = WET_CEIL / wetEnv
-                    wl *= comp
-                    wr *= comp
-                }
-                // 回声大的时候原声让出一点余量，加起来不顶满
-                val duck = 1f - DRY_DUCK * wet
-                if (ch == 2) {
-                    pcm[i] = limit((dry[0] * duck + wl) * gain)
-                    pcm[i + 1] = limit((dry[1] * duck + wr) * gain)
+                reverbSample(mono / ch, curBaseDelay, tapLeft, tapRight, curBaseDelay * 1.5f, out)
+                // 湿声峰值瞬时零滞后跟随 + 缓慢释放，再按软拐点平滑压进安全上限：
+                // 突发鼓点/低音尖峰在第一个样本即被接住，不会顶穿限幅器，释放平滑也不抽吸。
+                val rawPeak = max(kotlin.math.abs(out[0]), kotlin.math.abs(out[1]))
+                if (!rawPeak.isFinite()) {
+                    broken = true
+                    out[0] = 0f
+                    out[1] = 0f
                 } else {
-                    pcm[i] = limit((dry[0] * duck + (wl + wr) * 0.5f) * gain)
+                    wetEnv = if (rawPeak > wetEnv) rawPeak else wetEnv + (rawPeak - wetEnv) * wetRelease
+                    if (wetEnv > WET_RAW_KNEE) {
+                        val target = WET_RAW_KNEE + wetRoom * kotlin.math.tanh((wetEnv - WET_RAW_KNEE) / wetRoom)
+                        val comp = target / wetEnv
+                        out[0] *= comp
+                        out[1] *= comp
+                    }
+                }
+                val wl = out[0] * curWet
+                val wr = out[1] * curWet
+                // 回声大的时候原声让出充足余量，按当前 wet 成比例压低，所有混响强度下稳态与瞬态都不顶满
+                val duck = 1f - DRY_DUCK * curWet
+                if (ch == 2) {
+                    output[i] = limit((dry[0] * duck + wl) * curGain)
+                    output[i + 1] = limit((dry[1] * duck + wr) * curGain)
+                } else {
+                    output[i] = limit((dry[0] * duck + (wl + wr) * 0.5f) * curGain)
                 }
             } else {
-                for (c in 0 until ch) pcm[i + c] = limit(dry[c] * gain)
+                for (c in 0 until ch) output[i + c] = limit(dry[c] * curGain)
             }
             i += ch
         }
@@ -239,9 +291,8 @@ object EnvironmentAudio {
     }
 
     /**
-     * 写回 16 位前的软限幅（#58）：回声叠在原声上、低通滤波的过冲都可能超出满幅，
-     * 低音重的歌原声本来就接近满幅，直接截断会大片削波、听起来"炸"。
-     * 低于 [LIMIT_KNEE] 原样不动，超出的部分平滑压进剩下的余量里，永远到不了满幅。
+     * 写回 16 位前的软限幅：回声叠在原声上、均衡器与低通滤波的过冲都可能接近满幅。
+     * 低于 [LIMIT_KNEE] 原样不动，超出的部分平滑压进 [LIMIT_CEIL] 以内，永远不触及 ±32767 削波。
      */
     private fun limit(x: Float): Short {
         if (!x.isFinite()) {
@@ -250,23 +301,22 @@ object EnvironmentAudio {
         }
         val a = kotlin.math.abs(x)
         if (a <= LIMIT_KNEE) return x.toInt().toShort()
-        val room = 32767f - LIMIT_KNEE
+        val room = LIMIT_CEIL - LIMIT_KNEE
         val y = LIMIT_KNEE + room * kotlin.math.tanh((a - LIMIT_KNEE) / room)
-        return (if (x < 0) -y else y).toInt().toShort()
+        val clamped = y.toInt().coerceAtMost(32766)
+        return (if (x < 0) -clamped else clamped).toShort()
     }
 
-    /** 湿声峰值包络，和它的起音 / 释放系数（按采样率算） */
+    /** 湿声峰值包络，和它的释放系数（按采样率算；起音零滞后，避免瞬态顶穿限幅器） */
     private var wetEnv = 0f
-    private var wetAttack = 0.02f
     private var wetRelease = 0.0001f
 
     private fun setup(sampleRate: Int) {
         rate = sampleRate
-        wetAttack = (1.0 - exp(-1.0 / (WET_ATTACK_S * sampleRate))).toFloat()
         wetRelease = (1.0 - exp(-1.0 / (WET_RELEASE_S * sampleRate))).toFloat()
         val scale = sampleRate / 44100f
         // 延迟线要装得下最晚的一次早期反射加后期混响的预延迟
-        delay = FloatArray((MAX_EARLY_MS / 1000f * sampleRate * (TAP_TIMES.last() + 0.5f)).toInt() + 2)
+        delay = FloatArray(((MAX_EARLY_MS / 1000f * sampleRate * (TAP_TIMES.last() + 0.5f)).toInt() + 2).coerceAtLeast(4))
         delayPos = 0
         combs = Array(2) { side -> Array(COMB_SAMPLES.size) { FloatArray(((COMB_SAMPLES[it] + side * STEREO_SPREAD) * scale).toInt().coerceAtLeast(1)) } }
         allpasses = Array(2) { side -> Array(ALLPASS_SAMPLES.size) { FloatArray(((ALLPASS_SAMPLES[it] + side * STEREO_SPREAD) * scale).toInt().coerceAtLeast(1)) } }
@@ -302,7 +352,7 @@ object EnvironmentAudio {
     }
 
     /** 一个采样的回声：早期反射（几次清楚的回声）+ 后期混响（并联梳状滤波器，再串全通滤波器把回声打散） */
-    private fun reverbSample(input: Float, baseDelay: Float, tapLeft: FloatArray, tapRight: FloatArray, lateDelay: Int, out: FloatArray) {
+    private fun reverbSample(input: Float, baseDelay: Float, tapLeft: FloatArray, tapRight: FloatArray, lateDelay: Float, out: FloatArray) {
         val size = delay.size
         delay[delayPos] = input
         var earlyL = 0f
@@ -312,7 +362,7 @@ object EnvironmentAudio {
             earlyL += v * tapLeft[t]
             earlyR += v * tapRight[t]
         }
-        val lateInput = delay[Math.floorMod(delayPos - lateDelay.coerceIn(0, size - 1), size)] * lateLevel
+        val lateInput = read(lateDelay, size) * lateLevel
         delayPos = if (delayPos + 1 == size) 0 else delayPos + 1
 
         for (side in 0..1) {
@@ -351,8 +401,9 @@ object EnvironmentAudio {
 
     /** 不加滤波时的截止频率（等于不处理） */
     private const val OPEN_CUTOFF = 20000f
-    /** 软限幅从这里开始压（约 -1.9 dBFS），之下完全不变 */
-    private const val LIMIT_KNEE = 26000f
+    /** 软限幅从这里开始压（约 -0.9 dBFS），之下完全不变；渐近上限留出余量永不到满幅 */
+    private const val LIMIT_KNEE = 29500f
+    private const val LIMIT_CEIL = 32760f
     private const val WATER_CUTOFF = 450f
     /** 完全封闭的石头房里闷到多少 */
     private const val HARD_ROOM_CUTOFF = 10000f
@@ -366,11 +417,12 @@ object EnvironmentAudio {
     private const val MAX_EARLY_MS = 80f
     private const val SMOOTH_MS = 350f
     private const val ALLPASS_GAIN = 0.5f
-    /** 湿声峰值上限（约满幅的 30%）：响的歌回声也照样听得见，但叠上原声不会顶满 */
-    private const val WET_CEIL = 9800f
-    /** 湿声包络：起音 1ms（尖峰马上压住），释放 250ms（不会一抽一抽地忽大忽小） */
-    private const val WET_ATTACK_S = 0.001
+    /** 湿声软上限（按 wet 缩放前的原始湿声幅度；wet=0.6 时约 7800，与压低后的原声相加低于 LIMIT_KNEE） */
+    private const val WET_RAW_CEIL = 13000f
+    /** 湿声软压缩起压点（约上限 70%），之下保持原始动态，之上平滑压向 WET_RAW_CEIL */
+    private const val WET_RAW_KNEE = 9100f
+    /** 湿声包络释放时间：250ms 缓慢释放（不会一抽一抽地忽大忽小） */
     private const val WET_RELEASE_S = 0.25
-    /** 回声最大时原声压低多少（wet 0.6 时约 -2.6 dB） */
-    private const val DRY_DUCK = 0.45f
+    /** 回声最大时原声压低比例（wet 0.6 时约 -3.5 dB，稳态与瞬态叠加均有余量） */
+    private const val DRY_DUCK = 0.55f
 }

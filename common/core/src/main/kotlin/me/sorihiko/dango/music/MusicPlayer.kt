@@ -789,8 +789,8 @@ object MusicPlayer {
     private fun loudnessGain(url: NeteaseApi.SongUrl): Float {
         if (!normalize || url.gainDb == 0f) return 1f
         var gain = Math.pow(10.0, url.gainDb / 20.0).toFloat()
-        // 有峰值就别把峰值推过 1（会破音）
-        if (url.peak > 0f) gain = minOf(gain, 0.98f / url.peak)
+        // 有峰值就留出约 0.9 dB 余量，避免后续均衡器与环境混响叠满破音
+        if (url.peak > 0f) gain = minOf(gain, 0.90f / url.peak)
         return gain.coerceIn(0.25f, 2f)
     }
 
@@ -894,6 +894,7 @@ object MusicPlayer {
             var driftCorrector: PcmDriftCorrector? = null
             var stretcher: SoundStretcher? = null
             var equalizer: Equalizer? = null
+            var eqBuffer = FloatArray(0)
             var outUs = 0L
             var songOutMs = skipped.toDouble()
             clearAnchors()
@@ -1037,11 +1038,16 @@ object MusicPlayer {
                 val tunedFrames = outLen / ch
                 val tunedMs = tunedFrames * 1000f / frame.rate
                 val chunkSongMs = songOutMs
-                // 均衡器：关着就不经过（再开时滤波器从静止开始）
+                // 均衡器与环境音效：开启均衡器时先输出浮点样本再进环境音效，仅在末端做一次软限幅，避免双重失真
                 val eqGains = tune.eq
-                if (eqGains == null) equalizer = null
-                else (equalizer ?: Equalizer(ch, frame.rate).also { equalizer = it }).process(outPcm, outLen, eqGains)
-                EnvironmentAudio.process(outPcm, outLen, ch, frame.rate, tunedMs)
+                if (eqGains == null) {
+                    equalizer = null
+                    EnvironmentAudio.process(outPcm, outLen, ch, frame.rate, tunedMs)
+                } else {
+                    if (eqBuffer.size < outLen) eqBuffer = FloatArray(outLen)
+                    (equalizer ?: Equalizer(ch, frame.rate).also { equalizer = it }).processToFloat(outPcm, outLen, eqGains, eqBuffer)
+                    EnvironmentAudio.process(eqBuffer, outPcm, outLen, ch, frame.rate, tunedMs)
+                }
                 // 一起听成员：PCM 无感微调速（单人 / 房主 / 不在房间时完全旁路，不计算也不改样本）
                 if (driftCorrector == null && party.role == me.sorihiko.dango.party.ListenParty.Role.MEMBER) {
                     driftCorrector = PcmDriftCorrector(ch, frame.rate)
